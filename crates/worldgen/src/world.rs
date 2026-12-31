@@ -7,6 +7,7 @@ use ekagen_osm_extract::MapData;
 use ekagen_route::Route;
 use ekagen_terrain::ElevationSource;
 
+use crate::buildings::{BuildingSettings, Buildings};
 use crate::landcover::{Cover, CoverAt, Landcover};
 use crate::road_index::RoadIndex;
 
@@ -46,6 +47,8 @@ pub struct WorldSettings {
     pub tree_clearance_m: f64,
     /// The colours of trees drawn as simple generated shapes.
     pub tree_colors: crate::vegetation::TreeColors,
+    /// How buildings are made, and the parts to make them from.
+    pub buildings: BuildingSettings,
 }
 
 impl Default for WorldSettings {
@@ -63,6 +66,7 @@ impl Default for WorldSettings {
             conifer_share: 0.5,
             tree_clearance_m: 6.0,
             tree_colors: crate::vegetation::TreeColors::default(),
+            buildings: BuildingSettings::default(),
         }
     }
 }
@@ -125,6 +129,7 @@ pub struct World {
     /// Whether the elevation source has data anywhere along the route.
     has_terrain: bool,
     pub(crate) landcover: Landcover,
+    pub(crate) buildings: Buildings,
 }
 
 impl World {
@@ -160,7 +165,13 @@ impl World {
         let has_terrain = !differences_m.is_empty();
         let terrain_offset_m = median(&mut differences_m).unwrap_or(0.0);
 
+        let chunk_size_m = settings.terrain_cell_m * settings.terrain_chunk_cells as f64;
+        let buildings = map
+            .map(|map| Buildings::new(map, &projection, chunk_size_m, &settings.buildings))
+            .unwrap_or_default();
+
         Self {
+            buildings,
             settings,
             projection,
             road: RoadIndex::new(points, elevations_m),

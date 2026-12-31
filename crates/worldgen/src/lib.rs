@@ -7,7 +7,8 @@
 //! So far the world is the road, the terrain around it coloured by what
 //! covers the ground (forest, farmland, water and so on), and the trees of
 //! the forests: as simple generated shapes, or as placements for the
-//! application to draw with models. Buildings come next.
+//! application to draw with models. Buildings are placements of parts
+//! where an outline fits one, and extruded outlines elsewhere.
 //!
 //! # Coordinates
 //!
@@ -29,6 +30,7 @@
 //! is bent to meet the road: level with it next to the road, blending into
 //! the real terrain over a set distance.
 
+mod buildings;
 mod hash;
 mod landcover;
 mod mesh;
@@ -38,6 +40,7 @@ mod terrain;
 mod vegetation;
 mod world;
 
+pub use buildings::{BuildingChunk, BuildingPart, BuildingPlacement, BuildingSettings};
 pub use landcover::Cover;
 pub use mesh::MeshData;
 pub use terrain::ChunkId;

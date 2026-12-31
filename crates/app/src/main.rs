@@ -16,11 +16,11 @@ mod build_info;
 mod cli;
 mod diagnostics;
 mod logging;
+mod part_models;
 mod paths;
 mod prepare;
 mod ride_screen;
 mod screenshot;
-mod tree_models;
 mod world_view;
 
 use bevy::prelude::*;
@@ -81,7 +81,10 @@ fn main() {
     })
     .add_plugins(ride_screen::RideScreenPlugin { options });
     if riding {
-        app.insert_resource(world_view::TreeModelSet(tree_models::TreeModels::bundled()));
+        app.insert_resource(world_view::TreeModelSet(part_models::TreeModels::bundled()));
+        app.insert_resource(world_view::BuildingModelSet(
+            part_models::BuildingModels::bundled(),
+        ));
         app.add_plugins(world_view::WorldViewPlugin);
     }
     if let Some(screenshot) = screenshot {

@@ -204,9 +204,16 @@ fn prepare(path: &Path, context: &Context<'_>) -> Result<Prepared, String> {
         seed: seed_from(&route_key),
         // Distant trees are simple shapes in the colours of the models
         // drawn close up.
-        tree_colors: crate::tree_models::TreeModels::bundled()
+        tree_colors: crate::part_models::TreeModels::bundled()
             .map(|models| models.colors())
             .unwrap_or_default(),
+        // Without building models every building is an extruded outline.
+        buildings: ekagen_worldgen::BuildingSettings {
+            parts: crate::part_models::BuildingModels::bundled()
+                .map(|models| models.parts())
+                .unwrap_or_default(),
+            ..Default::default()
+        },
         ..WorldSettings::default()
     };
     let world = World::new(&route, elevation, map.as_ref(), settings);

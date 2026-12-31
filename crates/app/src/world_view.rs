@@ -31,11 +31,14 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use ekagen_parts::PartMesh;
-use ekagen_worldgen::{ChunkId, MeshData, TreePlacement, World, WorldPoint};
+use ekagen_parts::{Front, PartMesh};
+use ekagen_worldgen::{
+    BuildingChunk as BuildingPlan, BuildingPlacement, ChunkId, MeshData, TreePlacement, World,
+    WorldPoint,
+};
 
+use crate::part_models::{BuildingModels, TreeModels};
 use crate::ride_screen::{RideSystems, RideView};
-use crate::tree_models::TreeModels;
 
 /// The height of the rider's eyes above the road, in metres.
 const EYE_HEIGHT_M: f64 = 1.5;
@@ -57,6 +60,10 @@ const SLOW_FRAME_MIN_S: f64 = 0.025;
 /// no trees are drawn.
 const TREE_LEVEL_DISTANCES_M: [f64; 4] = [250.0, 600.0, 1100.0, 2000.0];
 
+/// How far buildings are drawn, in metres, if the draw distance is not
+/// shorter. Beyond it a town is only the colour of its ground.
+const BUILDING_RANGE_M: f64 = 2000.0;
+
 /// For how long after the world view did something a slow frame is put
 /// down to it, in seconds. What is put on screen in one frame reaches the
 /// GPU in the frames after it.
@@ -71,6 +78,7 @@ impl Plugin for WorldViewPlugin {
             .init_resource::<FrameWork>()
             .init_resource::<TreeModelSet>()
             .init_resource::<TreeModelRange>()
+            .init_resource::<BuildingModelSet>()
             .add_systems(Startup, spawn_camera_and_light)
             .add_systems(
                 Update,
@@ -115,6 +123,12 @@ impl Default for DrawDistance {
 #[derive(Resource, Default)]
 pub struct TreeModelSet(pub Option<Arc<TreeModels>>);
 
+/// The building models. Without any, every building is an extruded
+/// outline. They must be the models whose parts the world was generated
+/// with: placements refer to them by position.
+#[derive(Resource, Default)]
+pub struct BuildingModelSet(pub Option<Arc<BuildingModels>>);
+
 /// How far trees are drawn as models: the number of levels of detail,
 /// counted from the nearest, whose trees are models (see
 /// [`TREE_LEVEL_DISTANCES_M`]). Beyond them trees are simple shapes. This
@@ -158,6 +172,15 @@ struct TerrainChunk;
 #[derive(Component)]
 struct TreeChunk;
 
+/// The buildings of a chunk that are on screen: the parent of one entity
+/// per building part and of the mesh of the extruded buildings.
+#[derive(Component)]
+struct BuildingChunk;
+
+/// One building drawn as a part. A child of its [`BuildingChunk`].
+#[derive(Component)]
+struct PartBuilding;
+
 /// One tree drawn as a model. A child of its [`TreeChunk`].
 #[derive(Component)]
 struct ModelTree;
@@ -169,6 +192,7 @@ enum Job {
     /// The trees of a chunk at a level of detail, as models or as one mesh
     /// of simple shapes.
     Trees(ChunkId, usize, bool),
+    Buildings(ChunkId),
 }
 
 /// What a background thread built.
@@ -183,14 +207,68 @@ enum Product {
     Mesh(Option<(WorldPoint, MeshData)>),
     /// Trees to draw as models.
     Trees(Option<(WorldPoint, Vec<TreePlacement>)>),
+    Buildings(Option<BuildingPlan>),
+}
+
+/// The meshes of the building models, in the order world generation
+/// refers to them.
+struct BuildingMeshes {
+    models: Vec<BuildingMesh>,
+    material: Handle<StandardMaterial>,
+}
+
+struct BuildingMesh {
+    mesh: Handle<Mesh>,
+    front: Front,
+    /// The middle of the model's base (x, z), in metres.
+    center: [f32; 2],
+}
+
+impl BuildingMeshes {
+    /// The mesh for a placement and where to put it, relative to the
+    /// origin of its chunk.
+    fn place(&self, placement: &BuildingPlacement) -> Option<(Handle<Mesh>, Transform)> {
+        let model = self.models.get(placement.part)?;
+        // The placement is for a model whose front faces +z and whose
+        // width is along x. Other models are turned to match.
+        let (turn, across_is_x) = match model.front {
+            Front::PlusZ => (0.0, true),
+            Front::MinusZ => (std::f32::consts::PI, true),
+            Front::PlusX => (-std::f32::consts::FRAC_PI_2, false),
+            Front::MinusX => (std::f32::consts::FRAC_PI_2, false),
+        };
+        let scale = if across_is_x {
+            Vec3::new(
+                placement.scale_width,
+                placement.scale_height,
+                placement.scale_depth,
+            )
+        } else {
+            Vec3::new(
+                placement.scale_depth,
+                placement.scale_height,
+                placement.scale_width,
+            )
+        };
+        let rotation = Quat::from_rotation_y(placement.yaw + turn);
+        // Put the middle of the model's base, not its origin, on the spot.
+        let center = Vec3::new(model.center[0], 0.0, model.center[1]);
+        let translation = Vec3::from_array(placement.offset) - rotation * (scale * center);
+        Some((
+            model.mesh.clone(),
+            Transform {
+                translation,
+                rotation,
+                scale,
+            },
+        ))
+    }
 }
 
 /// The meshes of the tree models, with the height of each model in metres.
 struct TreeMeshes {
     conifers: Vec<(Handle<Mesh>, f32)>,
     broadleaves: Vec<(Handle<Mesh>, f32)>,
-    /// Models are closed shapes seen from outside, but some are modelled
-    /// with single sheets, so both sides are drawn.
     material: Handle<StandardMaterial>,
 }
 
@@ -221,6 +299,16 @@ struct ChunkLoader {
     material: Handle<StandardMaterial>,
     /// The tree models, if there are any.
     tree_meshes: Option<TreeMeshes>,
+    /// The buildings of the chunks near the rider.
+    buildings: HashMap<ChunkId, BuildingState>,
+    /// The building models, if there are any.
+    building_meshes: Option<BuildingMeshes>,
+}
+
+enum BuildingState {
+    Pending,
+    /// On screen. `None` for a chunk without buildings.
+    Loaded(Option<Entity>),
 }
 
 enum TerrainState {
@@ -250,7 +338,12 @@ impl ChunkLoader {
             .values()
             .filter(|state| state.pending.is_some())
             .count();
-        terrain + trees
+        let buildings = self
+            .buildings
+            .values()
+            .filter(|state| matches!(state, BuildingState::Pending))
+            .count();
+        terrain + trees + buildings
     }
 }
 
@@ -262,7 +355,7 @@ struct FrameWork {
     shown: usize,
     /// Chunks taken off screen this frame.
     removed: usize,
-    /// Trees put on screen as models this frame.
+    /// Trees and buildings put on screen as models this frame.
     trees_shown: usize,
     /// What was done in the frames of the last [`RECENT_WORK_S`]: the time
     /// in seconds since the start, then chunks shown, chunks removed and
@@ -355,6 +448,7 @@ fn start_world(
     view: Option<Res<RideView>>,
     loader: Option<Res<ChunkLoader>>,
     tree_models: Res<TreeModelSet>,
+    building_models: Res<BuildingModelSet>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -363,8 +457,31 @@ fn start_world(
     };
     let world = Arc::clone(&view.world);
 
+    // Every part is coloured per vertex and shares this material. Models
+    // are closed shapes seen from outside, but some are modelled with
+    // single sheets, so both sides are drawn.
+    let part_material = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 1.0,
+        reflectance: 0.1,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    let building_meshes = building_models.0.as_ref().map(|models| BuildingMeshes {
+        models: models
+            .models
+            .iter()
+            .map(|model| BuildingMesh {
+                mesh: meshes.add(part_to_bevy_mesh(&model.mesh)),
+                front: model.front,
+                center: model.center,
+            })
+            .collect(),
+        material: part_material.clone(),
+    });
     let tree_meshes = tree_models.0.as_ref().map(|models| {
-        let mut upload = |models: &[crate::tree_models::TreeModel]| {
+        let mut upload = |models: &[crate::part_models::TreeModel]| {
             models
                 .iter()
                 .map(|model| (meshes.add(part_to_bevy_mesh(&model.mesh)), model.height_m))
@@ -373,14 +490,7 @@ fn start_world(
         TreeMeshes {
             conifers: upload(&models.conifers),
             broadleaves: upload(&models.broadleaves),
-            material: materials.add(StandardMaterial {
-                base_color: Color::WHITE,
-                perceptual_roughness: 1.0,
-                reflectance: 0.1,
-                double_sided: true,
-                cull_mode: None,
-                ..default()
-            }),
+            material: part_material.clone(),
         }
     });
     let model_trees = tree_meshes.is_some();
@@ -476,6 +586,7 @@ fn start_world(
                         Job::Trees(id, level, false) => {
                             Product::Mesh(world.vegetation_chunk_mesh(id, level))
                         }
+                        Job::Buildings(id) => Product::Buildings(world.building_chunk(id)),
                     };
                     if results.send(Built { job, product }).is_err() {
                         return;
@@ -487,11 +598,16 @@ fn start_world(
         }
     }
     info!(
-        "world started: {} road chunk(s), {workers} building thread(s), terrain data: {}, map data: {}, tree models: {}",
+        "world started: {} road chunk(s), {workers} building thread(s), terrain data: {}, map data: {}, \
+         buildings: {}, tree models: {}, building models: {}",
         world.road_chunk_count(),
         if world.has_terrain() { "yes" } else { "no" },
         if world.has_landcover() { "yes" } else { "no" },
-        if model_trees { "yes" } else { "no" }
+        world.building_count(),
+        if model_trees { "yes" } else { "no" },
+        building_meshes
+            .as_ref()
+            .map_or(0, |meshes| meshes.models.len())
     );
     commands.insert_resource(ChunkLoader {
         world,
@@ -501,6 +617,8 @@ fn start_world(
         results: Mutex::new(results),
         material,
         tree_meshes,
+        buildings: HashMap::new(),
+        building_meshes,
     });
 }
 
@@ -613,6 +731,32 @@ fn request_chunks(
         }
     }
 
+    // --- Buildings ---
+    if world.has_buildings() {
+        let range = BUILDING_RANGE_M.min(load_m);
+        let keep: HashSet<ChunkId> = near(range + chunk_size).into_iter().collect();
+        loader.buildings.retain(|id, state| {
+            if keep.contains(id) {
+                return true;
+            }
+            if let BuildingState::Loaded(Some(entity)) = state {
+                commands.entity(*entity).despawn();
+                work.removed += 1;
+            }
+            false
+        });
+        for id in near(range) {
+            if loader.buildings.contains_key(&id) {
+                continue;
+            }
+            missing += 1;
+            if pending < MAX_PENDING_CHUNKS && loader.jobs.send(Job::Buildings(id)).is_ok() {
+                loader.buildings.insert(id, BuildingState::Pending);
+                pending += 1;
+            }
+        }
+    }
+
     // --- Trees ---
     let model_levels = if loader.tree_meshes.is_some() {
         tree_model_range.levels
@@ -693,6 +837,7 @@ fn receive_chunks(
     };
     let mut shown = 0;
     let mut trees_shown = 0;
+    let mut buildings_shown = 0;
     for Built { job, product } in built {
         match job {
             Job::Terrain(id) => {
@@ -713,6 +858,53 @@ fn receive_chunks(
                     ))
                     .id();
                 loader.terrain.insert(id, TerrainState::Loaded(entity));
+                shown += 1;
+            }
+            Job::Buildings(id) => {
+                if !matches!(loader.buildings.get(&id), Some(BuildingState::Pending)) {
+                    continue;
+                }
+                let Product::Buildings(plan) = product else {
+                    continue;
+                };
+                let entity = plan.map(|plan| {
+                    let parent = commands
+                        .spawn((
+                            BuildingChunk,
+                            WorldAnchor(plan.origin),
+                            Transform::default(),
+                            Visibility::default(),
+                        ))
+                        .id();
+                    if let Some(mesh) = plan.extruded {
+                        commands.spawn((
+                            Mesh3d(meshes.add(to_bevy_mesh(mesh))),
+                            MeshMaterial3d(loader.material.clone()),
+                            Transform::default(),
+                            ChildOf(parent),
+                        ));
+                    }
+                    if let Some(models) = &loader.building_meshes {
+                        let bundles: Vec<_> = plan
+                            .placements
+                            .iter()
+                            .filter_map(|placement| {
+                                let (mesh, transform) = models.place(placement)?;
+                                Some((
+                                    PartBuilding,
+                                    Mesh3d(mesh),
+                                    MeshMaterial3d(models.material.clone()),
+                                    transform,
+                                    ChildOf(parent),
+                                ))
+                            })
+                            .collect();
+                        buildings_shown += bundles.len();
+                        commands.spawn_batch(bundles);
+                    }
+                    parent
+                });
+                loader.buildings.insert(id, BuildingState::Loaded(entity));
                 shown += 1;
             }
             Job::Trees(id, level, _) => {
@@ -775,6 +967,7 @@ fn receive_chunks(
                         }
                         parent
                     }),
+                    Product::Buildings(_) => None,
                 };
                 state.shown = Some((level, entity));
                 shown += 1;
@@ -782,7 +975,9 @@ fn receive_chunks(
         }
     }
     work.shown += shown;
-    work.trees_shown += trees_shown;
+    // Building parts count with the model trees: both are entities put on
+    // screen in bulk.
+    work.trees_shown += trees_shown + buildings_shown;
 }
 
 /// Points the camera along the road and places every piece of the world
@@ -879,7 +1074,7 @@ fn note_slow_frames(
         let building = loader.as_ref().map_or(0, |loader| loader.pending());
         info!(
             "slow frame: {:.0} ms (recent frames: {:.0} ms); in the last {RECENT_WORK_S} s: chunks shown \
-             {shown}, removed {removed}, model trees shown {trees}; being built {building}",
+             {shown}, removed {removed}, models shown {trees}; being built {building}",
             frame_s * 1000.0,
             work.average_s * 1000.0
         );
@@ -1163,7 +1358,7 @@ mod tests {
         let world = forest_world();
         let mut app = test_app(Arc::clone(&world), 1500.0);
         app.insert_resource(TreeModelSet(Some(
-            crate::tree_models::test_support::bundled_models(),
+            crate::part_models::test_support::bundled_models(),
         )));
         app.insert_resource(TreeModelRange { levels: 1 });
         app.insert_resource(DrawDistance { metres: 1000.0 });
@@ -1180,10 +1375,10 @@ mod tests {
         );
 
         // Each stands in a tree chunk, upright, between 7 m and 18 m tall.
-        let heights: Vec<f32> = crate::tree_models::test_support::bundled_models()
+        let heights: Vec<f32> = crate::part_models::test_support::bundled_models()
             .conifers
             .iter()
-            .chain(&crate::tree_models::test_support::bundled_models().broadleaves)
+            .chain(&crate::part_models::test_support::bundled_models().broadleaves)
             .map(|model| model.height_m)
             .collect();
         let (shortest, tallest) = heights.iter().fold((f32::MAX, 0.0f32), |(low, high), &h| {
@@ -1231,7 +1426,7 @@ mod tests {
         let world = forest_world();
         let mut app = test_app(Arc::clone(&world), 1500.0);
         app.insert_resource(TreeModelSet(Some(
-            crate::tree_models::test_support::bundled_models(),
+            crate::part_models::test_support::bundled_models(),
         )));
         app.insert_resource(DrawDistance { metres: 1000.0 });
         run_until_ready(&mut app);
@@ -1283,6 +1478,204 @@ mod tests {
         run_until_ready(&mut app);
         assert!(!is_mesh(&app, 900.0));
         assert_eq!(count::<ModelTree>(&mut app), all);
+    }
+
+    /// The test route through a town: rows of houses either side of the
+    /// road and one L-shaped hall, generated with the bundled parts.
+    fn town_world() -> Arc<World> {
+        use ekagen_osm_extract::{Building, BuildingClass};
+        let models = crate::part_models::test_support::bundled_buildings();
+        // The route runs north along 140°E from 38°N. A degree of
+        // latitude is about 111 km; of longitude here, about 87.8 km.
+        let ring = |east_m: f64, north_m: f64, corners: &[[f64; 2]]| -> Vec<Coord> {
+            let mut ring: Vec<Coord> = corners
+                .iter()
+                .map(|corner| {
+                    Coord::from_degrees(
+                        38.0 + (north_m + corner[1]) / 111_000.0,
+                        140.0 + (east_m + corner[0]) / 87_800.0,
+                    )
+                })
+                .collect();
+            ring.push(ring[0]);
+            ring
+        };
+        let building = |id: i64, class: BuildingClass, outer: Vec<Coord>| Area {
+            kind: AreaKind::Building,
+            id,
+            outer: vec![outer],
+            inner: Vec::new(),
+            building: Some(Building {
+                class,
+                levels: None,
+                height_m: None,
+            }),
+        };
+        let house = [[0.0, 0.0], [8.0, 0.0], [8.0, 11.0], [0.0, 11.0]];
+        let hall = [
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 15.0],
+            [15.0, 15.0],
+            [15.0, 40.0],
+            [0.0, 40.0],
+        ];
+        let mut areas = Vec::new();
+        for row in 0..60 {
+            let north = 300.0 + 20.0 * f64::from(row);
+            for (side, east) in [(0, 25.0), (1, -33.0)] {
+                let id = i64::from(row * 2 + side + 1);
+                areas.push(building(
+                    id,
+                    BuildingClass::House,
+                    ring(east, north, &house),
+                ));
+            }
+        }
+        areas.push(building(
+            1000,
+            BuildingClass::Industrial,
+            ring(80.0, 1400.0, &hall),
+        ));
+        let map = MapData {
+            areas,
+            ..MapData::default()
+        };
+        let terrain: Arc<dyn ElevationSource> = Arc::new(|_: LatLon| Some(80.0));
+        Arc::new(World::new(
+            &test_route(),
+            terrain,
+            Some(&map),
+            WorldSettings {
+                buildings: ekagen_worldgen::BuildingSettings {
+                    parts: models.parts(),
+                    ..Default::default()
+                },
+                ..WorldSettings::default()
+            },
+        ))
+    }
+
+    #[test]
+    fn buildings_are_drawn_as_parts_and_as_extruded_outlines() {
+        let world = town_world();
+        assert!(world.has_buildings());
+        let mut app = test_app(Arc::clone(&world), 1000.0);
+        app.insert_resource(BuildingModelSet(Some(
+            crate::part_models::test_support::bundled_buildings(),
+        )));
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+
+        // The houses are parts: 120 of them, all within range.
+        let parts = count::<PartBuilding>(&mut app);
+        assert_eq!(parts, 120);
+        let chunks = count::<BuildingChunk>(&mut app);
+        assert!((3..=12).contains(&chunks), "{chunks} building chunks");
+
+        // Each part stands upright in a building chunk, at a sensible size.
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(&ChildOf, &Transform), With<PartBuilding>>();
+        let seen: Vec<(Entity, Transform)> = query
+            .iter(app.world())
+            .map(|(parent, transform)| (parent.0, *transform))
+            .collect();
+        for (parent, transform) in &seen {
+            assert!(app.world().get::<BuildingChunk>(*parent).is_some());
+            assert!((transform.rotation * Vec3::Y - Vec3::Y).length() < 1e-5);
+            for scale in transform.scale.to_array() {
+                assert!((0.5..=2.0).contains(&scale), "{:?}", transform.scale);
+            }
+        }
+        // The hall is extruded: one chunk has a mesh child that is not a
+        // part.
+        let mut meshes = app
+            .world_mut()
+            .query_filtered::<&ChildOf, (With<Mesh3d>, Without<PartBuilding>, Without<ModelTree>)>(
+            );
+        let extruded = meshes
+            .iter(app.world())
+            .filter(|parent| app.world().get::<BuildingChunk>(parent.0).is_some())
+            .count();
+        assert_eq!(extruded, 1);
+
+        // Far from the town, the buildings are gone.
+        app.world_mut().resource_mut::<RideView>().distance_m = 3000.0;
+        app.insert_resource(DrawDistance { metres: 300.0 });
+        run_until_ready(&mut app);
+        assert_eq!(count::<PartBuilding>(&mut app), 0);
+        assert_eq!(count::<BuildingChunk>(&mut app), 0);
+    }
+
+    #[test]
+    fn without_models_every_building_is_extruded() {
+        // The world was generated with parts, but the view has no models:
+        // nothing is drawn for the placements, and nothing breaks.
+        let world = town_world();
+        let mut app = test_app(world, 1000.0);
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+        assert_eq!(count::<PartBuilding>(&mut app), 0);
+        assert!(count::<BuildingChunk>(&mut app) > 0);
+    }
+
+    #[test]
+    fn parts_are_put_with_the_middle_of_their_base_on_the_spot() {
+        let meshes = BuildingMeshes {
+            models: vec![
+                BuildingMesh {
+                    mesh: Handle::default(),
+                    front: Front::PlusZ,
+                    center: [2.0, -1.0],
+                },
+                BuildingMesh {
+                    mesh: Handle::default(),
+                    front: Front::PlusX,
+                    center: [0.0, 0.0],
+                },
+            ],
+            material: Handle::default(),
+        };
+        let placement = BuildingPlacement {
+            part: 0,
+            offset: [10.0, 5.0, -20.0],
+            // Facing west: a +z front turned to -x.
+            yaw: -std::f32::consts::FRAC_PI_2,
+            scale_width: 2.0,
+            scale_depth: 3.0,
+            scale_height: 1.5,
+        };
+        let (_, transform) = meshes.place(&placement).unwrap();
+        // The middle of the model's base lands on the spot.
+        let middle = transform.transform_point(Vec3::new(2.0, 0.0, -1.0));
+        assert!(
+            (middle - Vec3::new(10.0, 5.0, -20.0)).length() < 1e-4,
+            "{middle}"
+        );
+        // Its front (+z) points west, and it is as wide (x) as asked.
+        assert!((transform.rotation * Vec3::Z - Vec3::NEG_X).length() < 1e-5);
+        assert_eq!(transform.scale, Vec3::new(2.0, 1.5, 3.0));
+
+        // A model whose front is +x is turned so that +x points west, and
+        // its width is along z.
+        let (_, transform) = meshes
+            .place(&BuildingPlacement {
+                part: 1,
+                ..placement
+            })
+            .unwrap();
+        assert!((transform.rotation * Vec3::X - Vec3::NEG_X).length() < 1e-5);
+        assert_eq!(transform.scale, Vec3::new(3.0, 1.5, 2.0));
+
+        assert!(
+            meshes
+                .place(&BuildingPlacement {
+                    part: 9,
+                    ..placement
+                })
+                .is_none()
+        );
     }
 
     #[test]

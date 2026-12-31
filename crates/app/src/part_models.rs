@@ -1,15 +1,15 @@
-//! The tree models of the bundled part set.
+//! The models of the bundled part set: trees and buildings.
 //!
 //! The models are read once, outside Bevy, into plain meshes with a colour
-//! per vertex (see `ekagen_parts`). The world view draws them as instances
-//! close to the rider.
+//! per vertex (see `ekagen_parts`). The world view draws them as instances.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use bevy::log::{info, warn};
-use ekagen_parts::{PartKind, PartMesh, PartSet};
-use ekagen_worldgen::TreeColors;
+use ekagen_osm_extract::BuildingClass;
+use ekagen_parts::{Front, PartKind, PartMesh, PartSet};
+use ekagen_worldgen::{BuildingPart, TreeColors};
 
 use crate::paths;
 
@@ -115,6 +115,86 @@ impl TreeModels {
     }
 }
 
+/// One building model.
+pub struct BuildingModel {
+    pub mesh: PartMesh,
+    /// What world generation needs to know about the part.
+    pub part: BuildingPart,
+    pub front: Front,
+    /// The middle of the model's base (x, z), in metres. Not every model
+    /// is centred on its origin.
+    pub center: [f32; 2],
+}
+
+/// The building models, in the order of the part set. World generation
+/// refers to them by their position in this order.
+pub struct BuildingModels {
+    pub models: Vec<BuildingModel>,
+}
+
+impl BuildingModels {
+    /// Reads the building models of the part set in `directory`.
+    pub fn load(directory: &Path) -> Result<Self, String> {
+        let set =
+            PartSet::load(&directory.join("partset.ron")).map_err(|error| error.to_string())?;
+        let mut models = Vec::new();
+        for part in &set.parts {
+            let class = match part.kind {
+                PartKind::House => BuildingClass::House,
+                PartKind::Apartments => BuildingClass::Apartments,
+                PartKind::Shop => BuildingClass::Shop,
+                PartKind::Office => BuildingClass::Office,
+                PartKind::Industrial => BuildingClass::Industrial,
+                PartKind::Conifer | PartKind::Broadleaf | PartKind::Shrub | PartKind::Rock => {
+                    continue;
+                }
+            };
+            let mesh = set
+                .load_mesh(directory, part)
+                .map_err(|error| error.to_string())?;
+            let (low, high) = mesh.bounds();
+            models.push(BuildingModel {
+                mesh,
+                part: BuildingPart {
+                    class,
+                    width_m: f64::from(part.width_m),
+                    depth_m: f64::from(part.depth_m),
+                    height_m: f64::from(part.height_m),
+                },
+                front: part.front,
+                center: [(low[0] + high[0]) / 2.0, (low[2] + high[2]) / 2.0],
+            });
+        }
+        Ok(Self { models })
+    }
+
+    /// The models bundled with the application, read on first use. `None`
+    /// if they cannot be read; every building is then an extruded outline.
+    pub fn bundled() -> Option<Arc<BuildingModels>> {
+        static BUNDLED: OnceLock<Option<Arc<BuildingModels>>> = OnceLock::new();
+        BUNDLED
+            .get_or_init(|| {
+                let root = paths::asset_root()?;
+                match Self::load(&root.join(PART_SET)) {
+                    Ok(models) => {
+                        info!("building models: {}", models.models.len());
+                        Some(Arc::new(models))
+                    }
+                    Err(error) => {
+                        warn!("building models not loaded, buildings are plain blocks: {error}");
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+
+    /// The parts, for world generation.
+    pub fn parts(&self) -> Vec<BuildingPart> {
+        self.models.iter().map(|model| model.part).collect()
+    }
+}
+
 /// A part of a tree model, told by where its vertices are.
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -153,6 +233,14 @@ fn average<'a>(models: impl Iterator<Item = &'a TreeModel>, part: Part) -> Optio
 pub mod test_support {
     use super::*;
 
+    /// The bundled building models, found from the source tree.
+    pub fn bundled_buildings() -> Arc<BuildingModels> {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets")
+            .join(PART_SET);
+        Arc::new(BuildingModels::load(&directory).expect("the bundled part set loads"))
+    }
+
     /// The bundled models, found from the source tree.
     pub fn bundled_models() -> Arc<TreeModels> {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -189,6 +277,35 @@ mod tests {
         assert!(colors.broadleaf[1] > colors.broadleaf[0]);
         assert!(colors.trunk[0] > colors.trunk[2]);
         assert_ne!(colors, TreeColors::default());
+    }
+
+    #[test]
+    fn the_bundled_buildings_load() {
+        let models = test_support::bundled_buildings();
+        assert_eq!(models.models.len(), 60);
+        assert_eq!(models.parts().len(), 60);
+        for class in [
+            BuildingClass::House,
+            BuildingClass::Apartments,
+            BuildingClass::Shop,
+            BuildingClass::Office,
+            BuildingClass::Industrial,
+        ] {
+            assert!(models.parts().iter().any(|part| part.class == class));
+        }
+        // Some models are not centred on their origin, and the centre
+        // found accounts for it.
+        assert!(
+            models
+                .models
+                .iter()
+                .any(|model| model.center[0].abs() > 1.0)
+        );
+        for model in &models.models {
+            let (low, high) = model.mesh.bounds();
+            assert!((high[0] - model.center[0] - (model.center[0] - low[0])).abs() < 1e-3);
+        }
+        assert!(BuildingModels::load(Path::new("/nonexistent")).is_err());
     }
 
     #[test]
