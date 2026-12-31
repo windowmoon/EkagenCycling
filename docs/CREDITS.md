@@ -6,7 +6,24 @@ Every third-party asset must be listed here before it is committed.
 
 ## Bundled assets
 
-None yet.
+### 3D parts: Kenney kits
+
+Building and tree models in `assets/parts/generic/`, by Kenney (<https://kenney.nl>),
+under Creative Commons Zero (CC0 1.0):
+<https://creativecommons.org/publicdomain/zero/1.0/>.
+
+| Kit | Version | Source | Files used |
+|---|---|---|---|
+| City Kit (Suburban) | 2.0 | <https://kenney.nl/assets/city-kit-suburban> | 21 buildings (`building-type-*.glb`), `colormap.png` |
+| City Kit (Commercial) | 2.1 | <https://kenney.nl/assets/city-kit-commercial> | 19 buildings (`building-*.glb`), `colormap.png` |
+| City Kit (Industrial) | 2.0 | <https://kenney.nl/assets/city-kit-industrial> | 20 buildings (`building-*.glb`), `colormap.png` |
+| Nature Kit | 2.1 | <https://kenney.nl/assets/nature-kit> | 27 trees (`tree_*.glb`) |
+
+The files are unmodified copies from the "GLB format" folder of each kit
+("GLTF format" for the Nature Kit),
+downloaded on 2027-01-01. Each kit's `License.txt` is kept next to its files.
+`assets/parts/generic/partset.ron` describes the parts and names the source
+of each one.
 
 ## Fonts
 

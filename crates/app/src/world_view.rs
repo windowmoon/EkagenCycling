@@ -17,7 +17,11 @@
 //! grows with the length of the route (spec 5.8).
 //!
 //! Trees are drawn close to the rider only, and thinned out with distance
-//! (spec 5.5). Beyond that a forest is just dark ground.
+//! (spec 5.5). Beyond that a forest is just dark ground. The nearest trees
+//! are instances of the models of the part set: each tree is an entity that
+//! shares its mesh with every other tree of the same model, which the
+//! renderer draws in one batch (spec 5.8). Farther away, the trees of a
+//! chunk are one mesh of simple shapes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,9 +31,11 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use ekagen_worldgen::{ChunkId, MeshData, World, WorldPoint};
+use ekagen_parts::PartMesh;
+use ekagen_worldgen::{ChunkId, MeshData, TreePlacement, World, WorldPoint};
 
 use crate::ride_screen::{RideSystems, RideView};
+use crate::tree_models::TreeModels;
 
 /// The height of the rider's eyes above the road, in metres.
 const EYE_HEIGHT_M: f64 = 1.5;
@@ -51,6 +57,10 @@ const SLOW_FRAME_MIN_S: f64 = 0.025;
 /// no trees are drawn.
 const TREE_LEVEL_DISTANCES_M: [f64; 3] = [250.0, 600.0, 1100.0];
 
+/// The number of levels of detail, counted from the nearest, at which trees
+/// are drawn as models. Beyond them trees are simple shapes.
+const MODEL_TREE_LEVELS: usize = 1;
+
 pub struct WorldViewPlugin;
 
 impl Plugin for WorldViewPlugin {
@@ -58,6 +68,7 @@ impl Plugin for WorldViewPlugin {
         app.insert_resource(ClearColor(SKY))
             .init_resource::<DrawDistance>()
             .init_resource::<FrameWork>()
+            .init_resource::<TreeModelSet>()
             .add_systems(Startup, spawn_camera_and_light)
             .add_systems(
                 Update,
@@ -96,6 +107,11 @@ impl Default for DrawDistance {
     }
 }
 
+/// The tree models to draw near the rider. Without any, all trees are
+/// simple shapes.
+#[derive(Resource, Default)]
+pub struct TreeModelSet(pub Option<Arc<TreeModels>>);
+
 /// Where in the world an entity belongs. Its `Transform` is derived from
 /// this every frame.
 #[derive(Component)]
@@ -109,9 +125,14 @@ struct Sea;
 #[derive(Component)]
 struct TerrainChunk;
 
-/// The trees of a chunk that are on screen.
+/// The trees of a chunk that are on screen: one mesh of simple shapes, or
+/// the parent of one entity per tree.
 #[derive(Component)]
 struct TreeChunk;
+
+/// One tree drawn as a model. A child of its [`TreeChunk`].
+#[derive(Component)]
+struct ModelTree;
 
 /// Something for a background thread to build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,9 +145,38 @@ enum Job {
 /// What a background thread built.
 struct Built {
     job: Job,
-    /// The origin and the mesh, or `None` if there was nothing to draw (a
-    /// chunk without trees).
-    mesh: Option<(WorldPoint, MeshData)>,
+    product: Product,
+}
+
+/// The origin of a chunk and what to draw there, or `None` if there was
+/// nothing to draw (a chunk without trees).
+enum Product {
+    Mesh(Option<(WorldPoint, MeshData)>),
+    /// Trees to draw as models.
+    Trees(Option<(WorldPoint, Vec<TreePlacement>)>),
+}
+
+/// The meshes of the tree models, with the height of each model in metres.
+struct TreeMeshes {
+    conifers: Vec<(Handle<Mesh>, f32)>,
+    broadleaves: Vec<(Handle<Mesh>, f32)>,
+    /// Models are closed shapes seen from outside, but some are modelled
+    /// with single sheets, so both sides are drawn.
+    material: Handle<StandardMaterial>,
+}
+
+impl TreeMeshes {
+    /// The mesh for a tree and the scale that gives it the tree's height.
+    fn pick(&self, tree: &TreePlacement) -> Option<(Handle<Mesh>, f32)> {
+        let (wanted, other) = if tree.conifer {
+            (&self.conifers, &self.broadleaves)
+        } else {
+            (&self.broadleaves, &self.conifers)
+        };
+        let models = if wanted.is_empty() { other } else { wanted };
+        let (mesh, height_m) = models.get(tree.variant as usize % models.len().max(1))?;
+        Some((mesh.clone(), tree.height_m / height_m))
+    }
 }
 
 /// The state of the terrain and the trees around the rider.
@@ -140,6 +190,8 @@ struct ChunkLoader {
     jobs: Sender<Job>,
     results: Mutex<Receiver<Built>>,
     material: Handle<StandardMaterial>,
+    /// The tree models, if there are any.
+    tree_meshes: Option<TreeMeshes>,
 }
 
 enum TerrainState {
@@ -231,6 +283,17 @@ fn fog(draw_distance_m: f64) -> DistanceFog {
     }
 }
 
+fn part_to_bevy_mesh(part: &PartMesh) -> Mesh {
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, part.positions.clone())
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, part.normals.clone())
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, part.colors.clone())
+    .with_inserted_indices(Indices::U32(part.indices.clone()))
+}
+
 fn to_bevy_mesh(data: MeshData) -> Mesh {
     Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -256,6 +319,7 @@ fn start_world(
     mut commands: Commands,
     view: Option<Res<RideView>>,
     loader: Option<Res<ChunkLoader>>,
+    tree_models: Res<TreeModelSet>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -263,6 +327,28 @@ fn start_world(
         return;
     };
     let world = Arc::clone(&view.world);
+
+    let tree_meshes = tree_models.0.as_ref().map(|models| {
+        let mut upload = |models: &[crate::tree_models::TreeModel]| {
+            models
+                .iter()
+                .map(|model| (meshes.add(part_to_bevy_mesh(&model.mesh)), model.height_m))
+                .collect::<Vec<_>>()
+        };
+        TreeMeshes {
+            conifers: upload(&models.conifers),
+            broadleaves: upload(&models.broadleaves),
+            material: materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                perceptual_roughness: 1.0,
+                reflectance: 0.1,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            }),
+        }
+    });
+    let model_trees = tree_meshes.is_some();
 
     let road_material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
@@ -347,11 +433,16 @@ fn start_world(
                     let Ok(job) = next else {
                         return; // The application is closing.
                     };
-                    let mesh = match job {
-                        Job::Terrain(id) => Some(world.terrain_chunk_mesh(id)),
-                        Job::Trees(id, level) => world.vegetation_chunk_mesh(id, level),
+                    let product = match job {
+                        Job::Terrain(id) => Product::Mesh(Some(world.terrain_chunk_mesh(id))),
+                        Job::Trees(id, level) if model_trees && level < MODEL_TREE_LEVELS => {
+                            Product::Trees(world.vegetation_chunk_trees(id, level))
+                        }
+                        Job::Trees(id, level) => {
+                            Product::Mesh(world.vegetation_chunk_mesh(id, level))
+                        }
                     };
-                    if results.send(Built { job, mesh }).is_err() {
+                    if results.send(Built { job, product }).is_err() {
                         return;
                     }
                 }
@@ -361,10 +452,11 @@ fn start_world(
         }
     }
     info!(
-        "world started: {} road chunk(s), {workers} building thread(s), terrain data: {}, map data: {}",
+        "world started: {} road chunk(s), {workers} building thread(s), terrain data: {}, map data: {}, tree models: {}",
         world.road_chunk_count(),
         if world.has_terrain() { "yes" } else { "no" },
-        if world.has_landcover() { "yes" } else { "no" }
+        if world.has_landcover() { "yes" } else { "no" },
+        if model_trees { "yes" } else { "no" }
     );
     commands.insert_resource(ChunkLoader {
         world,
@@ -373,6 +465,7 @@ fn start_world(
         jobs,
         results: Mutex::new(results),
         material,
+        tree_meshes,
     });
 }
 
@@ -519,14 +612,14 @@ fn receive_chunks(
         results.try_iter().collect()
     };
     let mut shown = 0;
-    for Built { job, mesh } in built {
+    for Built { job, product } in built {
         match job {
             Job::Terrain(id) => {
                 // Only chunks that are still wanted.
                 if !matches!(loader.terrain.get(&id), Some(TerrainState::Pending)) {
                     continue;
                 }
-                let Some((origin, mesh)) = mesh else {
+                let Product::Mesh(Some((origin, mesh))) = product else {
                     continue;
                 };
                 let entity = commands
@@ -553,17 +646,54 @@ fn receive_chunks(
                 if let Some((_, Some(old))) = state.shown {
                     commands.entity(old).despawn();
                 }
-                let entity = mesh.map(|(origin, mesh)| {
-                    commands
-                        .spawn((
-                            TreeChunk,
-                            Mesh3d(meshes.add(to_bevy_mesh(mesh))),
-                            MeshMaterial3d(loader.material.clone()),
-                            WorldAnchor(origin),
-                            Transform::default(),
-                        ))
-                        .id()
-                });
+                let entity = match product {
+                    Product::Mesh(mesh) => mesh.map(|(origin, mesh)| {
+                        commands
+                            .spawn((
+                                TreeChunk,
+                                Mesh3d(meshes.add(to_bevy_mesh(mesh))),
+                                MeshMaterial3d(loader.material.clone()),
+                                WorldAnchor(origin),
+                                Transform::default(),
+                            ))
+                            .id()
+                    }),
+                    Product::Trees(trees) => trees.map(|(origin, trees)| {
+                        // The chunk is the parent, placed every frame like
+                        // any other piece of the world; the trees keep
+                        // their places relative to it.
+                        let parent = commands
+                            .spawn((
+                                TreeChunk,
+                                WorldAnchor(origin),
+                                Transform::default(),
+                                Visibility::default(),
+                            ))
+                            .id();
+                        if let Some(models) = &loader.tree_meshes {
+                            let material = models.material.clone();
+                            let bundles: Vec<_> = trees
+                                .iter()
+                                .filter_map(|tree| {
+                                    let (mesh, scale) = models.pick(tree)?;
+                                    Some((
+                                        ModelTree,
+                                        Mesh3d(mesh),
+                                        MeshMaterial3d(material.clone()),
+                                        Transform {
+                                            translation: Vec3::from_array(tree.offset),
+                                            rotation: Quat::from_rotation_y(tree.turn),
+                                            scale: Vec3::splat(scale),
+                                        },
+                                        ChildOf(parent),
+                                    ))
+                                })
+                                .collect();
+                            commands.spawn_batch(bundles);
+                        }
+                        parent
+                    }),
+                };
                 state.shown = Some((level, entity));
                 shown += 1;
             }
@@ -926,6 +1056,73 @@ mod tests {
         app.world_mut().resource_mut::<RideView>().distance_m = 900.0;
         run_until_ready(&mut app);
         assert_eq!(level(&app), Some(0));
+    }
+
+    #[test]
+    fn near_trees_are_models_when_there_are_models() {
+        let world = forest_world();
+        let mut app = test_app(Arc::clone(&world), 1500.0);
+        app.insert_resource(TreeModelSet(Some(
+            crate::tree_models::test_support::bundled_models(),
+        )));
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+
+        // Every tree of the nearest chunks is an entity of its own.
+        let rider = world.pose_at(1500.0).position;
+        let here = world.terrain_chunk_at(rider.east_m, rider.north_m);
+        let expected = world.vegetation_chunk_trees(here, 0).unwrap().1.len();
+        let models = count::<ModelTree>(&mut app);
+        assert!(
+            models >= expected,
+            "{models} model trees, {expected} in one chunk"
+        );
+
+        // Each stands in a tree chunk, upright, between 7 m and 18 m tall.
+        let heights: Vec<f32> = crate::tree_models::test_support::bundled_models()
+            .conifers
+            .iter()
+            .chain(&crate::tree_models::test_support::bundled_models().broadleaves)
+            .map(|model| model.height_m)
+            .collect();
+        let (shortest, tallest) = heights.iter().fold((f32::MAX, 0.0f32), |(low, high), &h| {
+            (low.min(h), high.max(h))
+        });
+        let mut trees = app
+            .world_mut()
+            .query_filtered::<(&ChildOf, &Transform), With<ModelTree>>();
+        let seen: Vec<(Entity, Transform)> = trees
+            .iter(app.world())
+            .map(|(parent, transform)| (parent.0, *transform))
+            .collect();
+        for (parent, transform) in &seen {
+            assert!(app.world().get::<TreeChunk>(*parent).is_some());
+            assert_eq!(transform.scale.x, transform.scale.y);
+            assert!(transform.scale.x >= 7.0 / tallest - 1e-3);
+            assert!(transform.scale.x <= 18.0 / shortest + 1e-3);
+            assert!((transform.rotation * Vec3::Y - Vec3::Y).length() < 1e-5);
+        }
+        // Distant chunks are still single meshes.
+        let loader = app.world().resource::<ChunkLoader>();
+        let far = world.terrain_chunk_at(rider.east_m + 900.0, rider.north_m);
+        let far_entity = loader.trees[&far].shown.unwrap().1.unwrap();
+        assert!(app.world().get::<Mesh3d>(far_entity).is_some());
+        let near_entity = loader.trees[&here].shown.unwrap().1.unwrap();
+        assert!(app.world().get::<Mesh3d>(near_entity).is_none());
+
+        // When the rider has gone, the models go with their chunk.
+        app.world_mut().resource_mut::<RideView>().distance_m = 0.0;
+        run_until_ready(&mut app);
+        assert!(app.world().get_entity(near_entity).is_err());
+        let mut trees = app
+            .world_mut()
+            .query_filtered::<&ChildOf, With<ModelTree>>();
+        let parents: Vec<Entity> = trees.iter(app.world()).map(|parent| parent.0).collect();
+        assert!(!parents.is_empty());
+        for parent in parents {
+            assert_ne!(parent, near_entity);
+            assert!(app.world().get::<TreeChunk>(parent).is_some());
+        }
     }
 
     #[test]

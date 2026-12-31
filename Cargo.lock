@@ -2459,6 +2459,7 @@ dependencies = [
  "ekagen_datastore",
  "ekagen_geo",
  "ekagen_osm_extract",
+ "ekagen_parts",
  "ekagen_physics",
  "ekagen_ride",
  "ekagen_route",
@@ -2504,6 +2505,16 @@ dependencies = [
  "ekagen_geo",
  "osmpbf",
  "postcard",
+ "serde",
+]
+
+[[package]]
+name = "ekagen_parts"
+version = "0.1.0"
+dependencies = [
+ "gltf",
+ "png",
+ "ron",
  "serde",
 ]
 

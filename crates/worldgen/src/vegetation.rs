@@ -1,12 +1,15 @@
 //! Trees.
 //!
-//! Forests are filled with simple generated trees: a trunk with a cone
-//! (conifer) or a rounded crown (broadleaved). They stand in for proper
-//! models until assets are brought in, and exercise the placement and the
-//! drawing of large numbers of objects in the meantime.
+//! Forests are filled with trees. This module decides where each tree
+//! stands and what it is like, and offers two ways to draw the trees of a
+//! terrain chunk:
 //!
-//! All the trees of one terrain chunk are merged into one mesh. A forest
-//! has far too many trees for each to be its own object.
+//! - as placements ([`World::vegetation_chunk_trees`]), for the application
+//!   to draw each tree as an instance of a model from the part set;
+//! - as one mesh of simple generated shapes
+//!   ([`World::vegetation_chunk_mesh`]): a trunk with a cone (conifer) or a
+//!   rounded crown (broadleaved). This is for trees too far away for a
+//!   model to be worth its triangles, and for when there are no models.
 //!
 //! # Levels of detail
 //!
@@ -33,11 +36,40 @@ const SALT_HEIGHT: u64 = 13;
 const SALT_SPECIES: u64 = 14;
 const SALT_SHADE: u64 = 15;
 const SALT_TURN: u64 = 16;
+const SALT_VARIANT: u64 = 17;
 
-/// Colours, in linear RGB.
-const TRUNK: [f64; 3] = [0.13, 0.09, 0.06];
-const CONIFER: [f64; 3] = [0.04, 0.12, 0.06];
-const BROADLEAF: [f64; 3] = [0.10, 0.22, 0.06];
+/// The colours of the simple generated trees, in linear RGB. The
+/// application sets them to match the models it draws close up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TreeColors {
+    pub trunk: [f64; 3],
+    pub conifer: [f64; 3],
+    pub broadleaf: [f64; 3],
+}
+
+impl Default for TreeColors {
+    fn default() -> Self {
+        Self {
+            trunk: [0.13, 0.09, 0.06],
+            conifer: [0.04, 0.12, 0.06],
+            broadleaf: [0.10, 0.22, 0.06],
+        }
+    }
+}
+
+/// Where to draw one tree as a model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TreePlacement {
+    /// Where the trunk meets the ground, relative to the origin returned
+    /// with the placements, in render axes (x east, y up, z south).
+    pub offset: [f32; 3],
+    pub height_m: f32,
+    /// How far the tree is turned about its trunk, in radians.
+    pub turn: f32,
+    pub conifer: bool,
+    /// A random number for choosing among the models of the tree's kind.
+    pub variant: u32,
+}
 
 /// One tree, before it is turned into triangles.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +82,8 @@ pub(crate) struct Tree {
     pub shade: f64,
     /// How far the tree is turned about its trunk, in radians.
     pub turn: f64,
+    /// A random number for choosing among models.
+    pub variant: u32,
     /// The tree's own random number in `0..1`, compared with the density
     /// of a level of detail to decide whether the tree is drawn there.
     pub rank: f64,
@@ -111,6 +145,7 @@ impl World {
                     conifer: random(SALT_SPECIES) < settings.conifer_share,
                     shade: 0.8 + 0.4 * random(SALT_SHADE),
                     turn: std::f64::consts::TAU * random(SALT_TURN),
+                    variant: (hash(seed, column, row, SALT_VARIANT) >> 32) as u32,
                     rank: random(SALT_KEEP),
                 });
             }
@@ -118,31 +153,60 @@ impl World {
         trees
     }
 
+    /// The trees drawn in a terrain chunk at a level of detail: 0 is every
+    /// tree, higher levels fewer (see [`TREE_DENSITIES`]).
+    fn trees_at_level(&self, id: ChunkId, level: usize) -> Vec<Tree> {
+        let density = TREE_DENSITIES[level.min(TREE_DENSITIES.len() - 1)];
+        self.trees_in(id)
+            .into_iter()
+            .filter(|tree| tree.rank < density)
+            .collect()
+    }
+
     /// Builds the mesh of the trees in a terrain chunk at a level of
-    /// detail: 0 draws every tree, higher levels fewer (see
-    /// [`TREE_DENSITIES`]). Returns `None` if there is nothing to draw.
+    /// detail, as simple generated shapes. Returns `None` if there is
+    /// nothing to draw.
     pub fn vegetation_chunk_mesh(
         &self,
         id: ChunkId,
         level: usize,
     ) -> Option<(WorldPoint, MeshData)> {
-        let density = TREE_DENSITIES[level.min(TREE_DENSITIES.len() - 1)];
-        let trees: Vec<Tree> = self
-            .trees_in(id)
-            .into_iter()
-            .filter(|tree| tree.rank < density)
-            .collect();
+        let trees = self.trees_at_level(id, level);
         let origin = trees.first()?.base;
         let mut mesh = MeshData::default();
         for tree in &trees {
-            add_tree(&mut mesh, tree, origin);
+            add_tree(&mut mesh, tree, origin, &self.settings.tree_colors);
         }
         Some((origin, mesh))
+    }
+
+    /// The trees in a terrain chunk at a level of detail, for drawing as
+    /// models: the same trees, in the same places, as
+    /// [`World::vegetation_chunk_mesh`] draws. Returns `None` if there is
+    /// nothing to draw.
+    pub fn vegetation_chunk_trees(
+        &self,
+        id: ChunkId,
+        level: usize,
+    ) -> Option<(WorldPoint, Vec<TreePlacement>)> {
+        let trees = self.trees_at_level(id, level);
+        let origin = trees.first()?.base;
+        let placements = trees
+            .iter()
+            .map(|tree| TreePlacement {
+                offset: tree.base.relative_to(origin),
+                height_m: tree.height_m as f32,
+                turn: tree.turn as f32,
+                conifer: tree.conifer,
+                variant: tree.variant,
+            })
+            .collect();
+        Some((origin, placements))
     }
 }
 
 /// Adds one tree's triangles to `mesh`.
-fn add_tree(mesh: &mut MeshData, tree: &Tree, origin: WorldPoint) {
+fn add_tree(mesh: &mut MeshData, tree: &Tree, origin: WorldPoint, colors: &TreeColors) {
     let height = tree.height_m;
     let color = |base: [f64; 3]| {
         [
@@ -178,7 +242,7 @@ fn add_tree(mesh: &mut MeshData, tree: &Tree, origin: WorldPoint) {
     const TRUNK_SIDES: usize = 4;
     let trunk_radius = 0.018 * height + 0.08;
     let trunk_top = if tree.conifer { 0.25 } else { 0.4 } * height;
-    let trunk_color = color(TRUNK);
+    let trunk_color = color(colors.trunk);
     let first = mesh.positions.len() as u32;
     for step in 0..TRUNK_SIDES {
         for up in [-0.5, trunk_top] {
@@ -196,7 +260,7 @@ fn add_tree(mesh: &mut MeshData, tree: &Tree, origin: WorldPoint) {
     const CROWN_SIDES: usize = 6;
     if tree.conifer {
         // A cone from a quarter of the way up to the top.
-        let crown_color = color(CONIFER);
+        let crown_color = color(colors.conifer);
         let radius = 0.20 * height;
         let first = mesh.positions.len() as u32;
         for step in 0..CROWN_SIDES {
@@ -214,7 +278,7 @@ fn add_tree(mesh: &mut MeshData, tree: &Tree, origin: WorldPoint) {
     } else {
         // A rounded crown: a ring at its widest, with a point above and
         // below.
-        let crown_color = color(BROADLEAF);
+        let crown_color = color(colors.broadleaf);
         let radius = 0.28 * height;
         let middle = 0.68 * height;
         let first = mesh.positions.len() as u32;
@@ -326,6 +390,63 @@ mod tests {
         for tree in world.trees_in(BESIDE_ROAD).iter().step_by(17) {
             let ground = world.ground_height_m(tree.base.east_m, tree.base.north_m);
             assert_eq!(tree.base.up_m, ground);
+        }
+    }
+
+    #[test]
+    fn placements_are_the_trees_of_the_mesh() {
+        let world = forest_world(WorldSettings::default());
+        let id = ChunkId { x: 2, y: 0 };
+        for level in 0..TREE_DENSITIES.len() {
+            let trees = world.trees_at_level(id, level);
+            let (origin, placements) = world.vegetation_chunk_trees(id, level).unwrap();
+            let (mesh_origin, _) = world.vegetation_chunk_mesh(id, level).unwrap();
+            assert_eq!(origin, mesh_origin);
+            assert_eq!(placements.len(), trees.len());
+            for (placement, tree) in placements.iter().zip(&trees) {
+                assert_eq!(placement.offset, tree.base.relative_to(origin));
+                assert_eq!(placement.height_m, tree.height_m as f32);
+                assert_eq!(placement.conifer, tree.conifer);
+            }
+        }
+        // The numbers that choose the models are spread out.
+        let (_, placements) = world.vegetation_chunk_trees(id, 0).unwrap();
+        for models in [2u32, 11, 16] {
+            let mut counts = vec![0usize; models as usize];
+            for placement in &placements {
+                counts[(placement.variant % models) as usize] += 1;
+            }
+            let expected = placements.len() / models as usize;
+            assert!(
+                counts
+                    .iter()
+                    .all(|&count| count > expected / 2 && count < expected * 2),
+                "{counts:?}"
+            );
+        }
+        assert!(
+            world
+                .vegetation_chunk_trees(ChunkId { x: 900, y: 900 }, 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_simple_trees_take_their_colours_from_the_settings() {
+        let colors = TreeColors {
+            trunk: [1.0, 0.0, 0.0],
+            conifer: [0.0, 1.0, 0.0],
+            broadleaf: [0.0, 0.0, 1.0],
+        };
+        let world = forest_world(WorldSettings {
+            tree_colors: colors,
+            ..WorldSettings::default()
+        });
+        let (_, mesh) = world.vegetation_chunk_mesh(BESIDE_ROAD, 0).unwrap();
+        // Every vertex is a shade of exactly one of the three colours.
+        for color in &mesh.colors {
+            let lit = color[..3].iter().filter(|&&value| value > 0.0).count();
+            assert_eq!(lit, 1, "{color:?}");
         }
     }
 
@@ -465,10 +586,11 @@ mod tests {
                 conifer,
                 shade: 1.0,
                 turn: 0.3,
+                variant: 0,
                 rank: 0.0,
             };
             let mut mesh = MeshData::default();
-            add_tree(&mut mesh, &tree, tree.base);
+            add_tree(&mut mesh, &tree, tree.base, &TreeColors::default());
             for (triangle, normal) in mesh
                 .indices
                 .as_chunks::<3>()

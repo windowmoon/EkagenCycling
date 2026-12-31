@@ -20,6 +20,7 @@ mod paths;
 mod prepare;
 mod ride_screen;
 mod screenshot;
+mod tree_models;
 mod world_view;
 
 use bevy::prelude::*;
@@ -80,6 +81,7 @@ fn main() {
     })
     .add_plugins(ride_screen::RideScreenPlugin { options });
     if riding {
+        app.insert_resource(world_view::TreeModelSet(tree_models::TreeModels::bundled()));
         app.add_plugins(world_view::WorldViewPlugin);
     }
     if let Some(screenshot) = screenshot {

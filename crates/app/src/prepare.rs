@@ -202,6 +202,11 @@ fn prepare(path: &Path, context: &Context<'_>) -> Result<Prepared, String> {
         // Until generated worlds are saved (spec 5.10), the seed comes from
         // the route file, so that a route looks the same every time.
         seed: seed_from(&route_key),
+        // Distant trees are simple shapes in the colours of the models
+        // drawn close up.
+        tree_colors: crate::tree_models::TreeModels::bundled()
+            .map(|models| models.colors())
+            .unwrap_or_default(),
         ..WorldSettings::default()
     };
     let world = World::new(&route, elevation, map.as_ref(), settings);

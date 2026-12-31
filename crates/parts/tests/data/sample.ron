@@ -1,0 +1,53 @@
+// A made-up part set for the tests. The files it names do not exist.
+(
+    name: "sample",
+    version: 1,
+    sources: [
+        (
+            id: "town-kit",
+            title: "Made-up Town Kit",
+            author: "Nobody",
+            license: Cc0,
+            url: "https://example.invalid/town-kit",
+        ),
+        (
+            id: "own",
+            title: "Parts made for this project",
+            author: "windowmoon",
+            license: Project,
+            url: "https://example.invalid/own",
+        ),
+    ],
+    parts: [
+        (
+            id: "house-a",
+            kind: House,
+            file: "town-kit/house-a.glb",
+            source: "town-kit",
+            scale: 6.0,
+            width_m: 9.0,
+            depth_m: 7.5,
+            height_m: 6.5,
+            front: PlusZ,
+        ),
+        (
+            id: "house-b",
+            kind: House,
+            file: "town-kit/house-b.glb",
+            source: "town-kit",
+            width_m: 11.0,
+            depth_m: 8.0,
+            height_m: 7.0,
+            front: MinusX,
+        ),
+        (
+            id: "pine",
+            kind: Conifer,
+            file: "own/pine.gltf",
+            source: "own",
+            width_m: 4.0,
+            depth_m: 4.0,
+            height_m: 12.0,
+        ),
+    ],
+)

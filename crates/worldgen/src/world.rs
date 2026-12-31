@@ -44,6 +44,8 @@ pub struct WorldSettings {
     pub conifer_share: f64,
     /// How close to the road's centre line trees may stand, in metres.
     pub tree_clearance_m: f64,
+    /// The colours of trees drawn as simple generated shapes.
+    pub tree_colors: crate::vegetation::TreeColors,
 }
 
 impl Default for WorldSettings {
@@ -60,6 +62,7 @@ impl Default for WorldSettings {
             tree_spacing_m: 7.0,
             conifer_share: 0.5,
             tree_clearance_m: 6.0,
+            tree_colors: crate::vegetation::TreeColors::default(),
         }
     }
 }

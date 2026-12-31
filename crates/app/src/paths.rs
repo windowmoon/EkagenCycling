@@ -61,6 +61,25 @@ pub fn asset_dir() -> String {
     asset_dir_for(exe.as_deref()).to_owned()
 }
 
+/// The folder of the bundled assets as a full path, for files the
+/// application reads itself. `None` if it cannot be found.
+///
+/// When the application is started with `cargo run`, there are no assets
+/// next to the executable; the ones in the source tree are used instead.
+pub fn asset_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let beside_exe = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|dir| dir.join(asset_dir_for(exe.as_deref())));
+    let in_source_tree = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(|dir| PathBuf::from(dir).join("..").join("..").join("assets"));
+    [beside_exe, in_source_tree]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.is_dir())
+}
+
 fn asset_dir_for(exe: Option<&Path>) -> &'static str {
     let in_macos_bundle = exe
         .and_then(Path::parent)

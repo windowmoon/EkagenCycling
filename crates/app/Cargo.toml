@@ -19,6 +19,7 @@ ekagen_datafetch = { workspace = true }
 ekagen_datastore = { workspace = true }
 ekagen_geo = { workspace = true }
 ekagen_osm_extract = { workspace = true }
+ekagen_parts = { workspace = true }
 ekagen_physics = { workspace = true }
 ekagen_ride = { workspace = true }
 ekagen_route = { workspace = true }

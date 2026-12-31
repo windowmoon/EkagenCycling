@@ -6,7 +6,8 @@
 //!
 //! So far the world is the road, the terrain around it coloured by what
 //! covers the ground (forest, farmland, water and so on), and the trees of
-//! the forests. Buildings come with a later milestone.
+//! the forests: as simple generated shapes, or as placements for the
+//! application to draw with models. Buildings come next.
 //!
 //! # Coordinates
 //!
@@ -40,4 +41,5 @@ mod world;
 pub use landcover::Cover;
 pub use mesh::MeshData;
 pub use terrain::ChunkId;
+pub use vegetation::{TreeColors, TreePlacement};
 pub use world::{Pose, World, WorldPoint, WorldSettings};
