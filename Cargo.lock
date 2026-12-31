@@ -2376,7 +2376,35 @@ name = "ekagen_app"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "ekagen_physics",
+ "ekagen_ride",
+ "ekagen_route",
  "ekagen_trainer",
+]
+
+[[package]]
+name = "ekagen_geo"
+version = "0.1.0"
+
+[[package]]
+name = "ekagen_physics"
+version = "0.1.0"
+
+[[package]]
+name = "ekagen_ride"
+version = "0.1.0"
+dependencies = [
+ "ekagen_geo",
+ "ekagen_physics",
+ "ekagen_route",
+]
+
+[[package]]
+name = "ekagen_route"
+version = "0.1.0"
+dependencies = [
+ "ekagen_geo",
+ "roxmltree",
 ]
 
 [[package]]
@@ -4376,6 +4404,15 @@ dependencies = [
  "serde_derive",
  "typeid",
  "unicode-ident",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

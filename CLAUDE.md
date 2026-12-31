@@ -6,14 +6,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナーと連携し、GPX/TCX のルートを OSM と標高データから手続き型生成した 3D 世界で走るデスクトップアプリ(Rust + Bevy)。GitHub で OSS として公開する(MIT と Apache 2.0 のデュアルライセンス)。
 
-**現時点は M0(リポジトリと CI の整備)。** アプリは診断画面だけを持つ(回転する立方体、ビルド情報、GPU、フレームレート、Bluetooth の確認結果、ログの場所)。ルートの読み込みも機器の制御もまだない。
+**現時点は M1 まで実装済み(M2 の前)。** アプリは、診断画面(回転する立方体、ビルド情報、GPU、フレームレート、Bluetooth の確認結果、ログの場所)と、文字だけの走行画面を持つ。走行画面は `ekagencycling --simulated-input <ROUTE>` で起動したときだけ動き、キーボードで設定したパワーでルート上を進む。3D の世界、機器の制御、ルートの選択画面はまだない。
 
-- `crates/app`(パッケージ名 `ekagen_app`、実行ファイル `ekagencycling`): Bevy アプリ本体。
-- `crates/trainer`(`ekagen_trainer`): Bluetooth。いまは可用性の確認(`probe`)だけ。
-- 仕様書 3.3節のほかのクレートは、まだ作っていない。
+クレート(`crates/<名前>`、パッケージ名は `ekagen_<名前>`):
+
+- `geo`: 緯度経度、距離、方位、局所平面への投影。
+- `route`: GPX と TCX の読み込み(`parse`)と正規化(`Route::from_raw`)。負荷に使う勾配はここで決まる。
+- `physics`: パワーと勾配から速度を求めるモデル(`BikeParams`)。
+- `ride`: 走行の進行(`Ride`)。位置を進める仕組みは `Propulsion` トレイトで差し替える(物理モデルか一定速度か)。
+- `trainer`: 機器の値(`Readings`)、模擬入力(`simulated`)、Bluetooth の可用性の確認(`probe`)。
+- `app`: Bevy アプリ本体(実行ファイル `ekagencycling`)。Bevy に依存するのはこのクレートだけ。
+
+- 仕様書 3.3節のほかのクレート(`terrain`、`osm_extract`、`worldgen`、`datastore`、`datafetch`、`datatool`、`ridelog`)は、まだ作っていない。
 - M0 の実機確認は Windows だけ済み。macOS(起動と Bluetooth の権限ダイアログ)と Ubuntu は未確認で、状況は仕様書 12章の表にある。
+- 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない。
 
-- `ekagencycling.md`: 仕様書(版0.26)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.27)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 

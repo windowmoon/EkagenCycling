@@ -1,0 +1,17 @@
+[package]
+name = "ekagen_route"
+description = "Reads GPX and TCX route files and prepares them for riding in Ekagen Cycling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ekagen_geo = { workspace = true }
+roxmltree = { workspace = true }
+
+[lints]
+workspace = true

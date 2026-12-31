@@ -10,8 +10,9 @@ gradient, and the mix of town, farmland and forest follow the real route;
 individual buildings do not. *Ekagen* (いいかげん) means "rough and ready",
 which is the idea.
 
-> **Status: early development.** The application currently opens a diagnostic
-> screen only. It cannot load a route or control a trainer yet.
+> **Status: early development.** The application can load a route and move
+> along it with power set from the keyboard, shown as text. There is no 3D
+> world yet, and trainers are not supported yet.
 
 ## Planned features
 
@@ -31,10 +32,20 @@ Every push builds the application for all three operating systems. Download
 the archive for your system from the *Artifacts* section of a run of the
 [CI workflow](https://github.com/windowmoon/EkagenCycling/actions/workflows/ci.yml).
 
-The diagnostic screen shows a rotating cube and a few lines of text: the
-build, the GPU in use, the frame rate, whether Bluetooth is usable, and the
-location of the log file. If something goes wrong, the log file is what to
-attach to a bug report.
+Started without arguments, the application shows a diagnostic screen: a
+rotating cube and a few lines of text with the build, the GPU in use, the
+frame rate, whether Bluetooth is usable, and the location of the log file.
+If something goes wrong, the log file is what to attach to a bug report.
+
+To try a ride, start it from a terminal with a GPX or TCX file:
+
+```sh
+ekagencycling --simulated-input path/to/route.gpx
+```
+
+The bottom of the window then shows the distance, speed, gradient,
+elevation, climbing and time. Set the power with the arrow keys (Up/Down
+changes it by 10 W, Right/Left by 50 W, and `0` stops pedalling).
 
 ### Windows
 

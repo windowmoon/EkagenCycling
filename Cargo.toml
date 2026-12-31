@@ -35,8 +35,13 @@ bevy = { version = "=0.20.1", default-features = false, features = [
     "ui_bevy_render",
 ] }
 btleplug = "0.13.7"
+roxmltree = "0.21.3"
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 
+ekagen_geo = { path = "crates/geo" }
+ekagen_physics = { path = "crates/physics" }
+ekagen_ride = { path = "crates/ride" }
+ekagen_route = { path = "crates/route" }
 ekagen_trainer = { path = "crates/trainer" }
 
 [workspace.lints.rust]
