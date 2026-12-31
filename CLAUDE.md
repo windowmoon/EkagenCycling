@@ -18,10 +18,11 @@ Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナ�
 - `app`: Bevy アプリ本体(実行ファイル `ekagencycling`)。Bevy に依存するのはこのクレートだけ。
 
 - 仕様書 3.3節のほかのクレート(`terrain`、`osm_extract`、`worldgen`、`datastore`、`datafetch`、`datatool`、`ridelog`)は、まだ作っていない。
+- M1 の走行画面は Windows の実機と実際の GPX で確認済み。
 - M0 の実機確認は Windows だけ済み。macOS(起動と Bluetooth の権限ダイアログ)と Ubuntu は未確認で、状況は仕様書 12章の表にある。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない。
 
-- `ekagencycling.md`: 仕様書(版0.27)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.28)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 
