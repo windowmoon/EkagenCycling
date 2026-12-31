@@ -24,6 +24,9 @@ Options:
   -V, --version             Print the version
 
 Development options:
+      --no-vsync            Do not wait for the display between frames, so
+                            that the frame rate shows how fast drawing
+                            really is
       --start-km <KM>       Start this far along the route
       --screenshot <FILE>   Save a picture of the window to FILE (PNG), then
                             exit
@@ -64,6 +67,9 @@ pub struct Options {
     pub mode: Option<Mode>,
     /// Whether downloading is forbidden.
     pub offline: bool,
+    /// Whether to draw as fast as possible instead of in step with the
+    /// display.
+    pub no_vsync: bool,
     /// Where along the route to start, in kilometres.
     pub start_km: Option<f64>,
     /// Where to save a picture of the window before exiting.
@@ -96,6 +102,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--offline" => options.offline = true,
+            "--no-vsync" => options.no_vsync = true,
             "--simulated-input" => set_mode(&mut options, Mode::SimulatedInput)?,
             "--playback" => {
                 let speed_kmh = number("--playback", &value("--playback")?)?;
@@ -198,6 +205,7 @@ mod tests {
     fn reads_the_development_options() {
         let parsed = options(&[
             "--offline",
+            "--no-vsync",
             "--start-km",
             "12.5",
             "--screenshot",
@@ -206,6 +214,8 @@ mod tests {
             "3",
         ]);
         assert!(parsed.offline);
+        assert!(parsed.no_vsync);
+        assert!(!options(&[]).no_vsync);
         assert_eq!(parsed.start_km, Some(12.5));
         assert_eq!(parsed.screenshot, Some(PathBuf::from("out.png")));
         assert_eq!(parsed.screenshot_after_s, Some(3.0));

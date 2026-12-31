@@ -23,7 +23,7 @@ mod screenshot;
 mod world_view;
 
 use bevy::prelude::*;
-use bevy::window::WindowResolution;
+use bevy::window::{PresentMode, WindowResolution};
 
 fn main() {
     let options = match cli::parse(std::env::args_os().skip(1)) {
@@ -47,6 +47,14 @@ fn main() {
     // With a route to ride, the 3D world takes the place of the diagnostic
     // scene.
     let riding = options.route.is_some();
+    // Normally frames are shown in step with the display, which caps the
+    // frame rate at the display's refresh rate. Without that, the frame
+    // rate shows how much headroom the renderer has.
+    let present_mode = if options.no_vsync {
+        PresentMode::AutoNoVsync
+    } else {
+        PresentMode::AutoVsync
+    };
     let screenshot = screenshot::ScreenshotPlugin::from_options(&options);
 
     let mut app = App::new();
@@ -61,6 +69,7 @@ fn main() {
                 primary_window: Some(Window {
                     title: build_info::APP_NAME.to_owned(),
                     resolution: WindowResolution::new(1280, 720),
+                    present_mode,
                     ..default()
                 }),
                 ..default()

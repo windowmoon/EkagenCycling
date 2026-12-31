@@ -49,6 +49,10 @@ The application builds the road and the terrain around it and rides along at
 that speed. The arrow keys change the speed and Space pauses. F1, F2 and F3
 set how far the terrain is drawn (1, 2 or 3.5 km).
 
+The frame rate shown at the top left is normally capped at your display's
+refresh rate. Add `--no-vsync` to remove the cap and see how fast the
+drawing really is.
+
 To ride with power instead, set from the keyboard:
 
 ```sh

@@ -12,6 +12,7 @@ Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナ�
 ekagencycling                                  # 診断画面(立方体、GPU、Bluetooth の確認結果)
 ekagencycling --playback 30 <ROUTE>            # 時速 30 km の一定速度で走行再生(機器なし)
 ekagencycling --simulated-input <ROUTE>        # キーボードで設定したパワーで走る
+ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画の余力を FPS で見る
 ```
 
 ルートの選択画面、機器の接続画面、HUD、建物や樹木、地図データはまだない。
@@ -30,10 +31,10 @@ ekagencycling --simulated-input <ROUTE>        # キーボードで設定した�
 - `app`: Bevy アプリ本体(実行ファイル `ekagencycling`)。`prepare`(ルートの準備を別スレッドで行う)、`ride_screen`(走行の進行と文字の表示)、`world_view`(3D の描画)。
 
 - 仕様書 3.3節のほかのクレート(`osm_extract`、`datatool`、`ridelog`)は、まだ作っていない。
-- 実機での確認状況は、仕様書 12章にある。M3 の描画は、まだ誰も画面で見ていない。
+- 実機での確認状況は、仕様書 12章にある。M3 の描画は Windows(Intel Iris Xe)で確認済み。フレームレートの余力は未測定(テスト機の画面が 30 fps で頭打ちのため)。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない。
 
-- `ekagencycling.md`: 仕様書(版0.29)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.31)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 

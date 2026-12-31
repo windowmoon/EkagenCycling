@@ -18,6 +18,7 @@ use ekagen_worldgen::World;
 
 use crate::cli::{Mode, Options, PLAYBACK_SPEED_RANGE_KMH};
 use crate::prepare::{Preparation, PrepareEvent, Prepared};
+use crate::world_view::DrawDistance;
 
 /// Shows the ride screen, or an explanation of why there is no ride.
 pub struct RideScreenPlugin {
@@ -315,14 +316,22 @@ fn advance_ride(
     }
 }
 
-fn update_panel(state: Res<RideState>, mut panel: Query<&mut Text, With<RidePanel>>) {
+fn update_panel(
+    state: Res<RideState>,
+    draw_distance: Option<Res<DrawDistance>>,
+    mut panel: Query<&mut Text, With<RidePanel>>,
+) {
     let Ok(mut text) = panel.single_mut() else {
         return;
     };
     let rendered = match state.as_ref() {
         RideState::Idle(message) => message.clone(),
         RideState::Preparing(_, status) => status.clone(),
-        RideState::Riding(active) => PanelData::from_ride(active).render(),
+        RideState::Riding(active) => {
+            let mut data = PanelData::from_ride(active);
+            data.draw_distance_m = draw_distance.map(|distance| distance.metres);
+            data.render()
+        }
     };
     // Only touch the text when it changed, to avoid laying it out every frame.
     if text.0 != rendered {
@@ -354,6 +363,8 @@ struct PanelData {
     readings: Readings,
     finished: bool,
     mode: PanelMode,
+    /// How far the terrain is drawn, if the 3D world is shown.
+    draw_distance_m: Option<f64>,
     notices: Vec<String>,
 }
 
@@ -376,6 +387,7 @@ impl PanelData {
                 Drive::Simulated(_) => PanelMode::Simulated,
                 Drive::Playback { paused, .. } => PanelMode::Playback { paused },
             },
+            draw_distance_m: None,
             notices: active.notices.clone(),
         }
     }
@@ -406,6 +418,11 @@ impl PanelData {
                 format_reading(self.readings.heart_rate_bpm)
             ),
         ];
+        if let Some(metres) = self.draw_distance_m {
+            lines.push(format!(
+                "Draw distance: {metres:.0} m (F1, F2, F3 to change)"
+            ));
+        }
         lines.extend(self.notices.iter().cloned());
         lines.push(
             match self.mode {
@@ -486,6 +503,7 @@ mod tests {
             },
             finished: false,
             mode: PanelMode::Simulated,
+            draw_distance_m: None,
             notices: Vec::new(),
         };
         let text = panel.render();
@@ -513,12 +531,13 @@ mod tests {
             readings: Readings::default(),
             finished: true,
             mode: PanelMode::Simulated,
+            draw_distance_m: Some(2000.0),
             notices: vec!["No elevation.".to_owned()],
         };
         let text = panel.render();
         assert!(text.contains("Route: Flat  [FINISHED]"));
         assert!(text.contains("Gradient: +0.0 %"));
-        assert!(text.contains("\nNo elevation.\n"));
+        assert!(text.contains("\nDraw distance: 2000 m (F1, F2, F3 to change)\nNo elevation.\n"));
     }
 
     #[test]
@@ -535,6 +554,7 @@ mod tests {
             readings: Readings::default(),
             finished: false,
             mode: PanelMode::Playback { paused: false },
+            draw_distance_m: None,
             notices: Vec::new(),
         };
         let text = panel.render();
