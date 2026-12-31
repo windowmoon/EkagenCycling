@@ -41,7 +41,7 @@ mod vegetation;
 mod world;
 
 pub use buildings::{
-    BuildingChunk, BuildingPart, BuildingPlacement, BuildingSettings, BuildingStats,
+    BuildingChunk, BuildingDetail, BuildingPart, BuildingPlacement, BuildingSettings, BuildingStats,
 };
 pub use landcover::Cover;
 pub use mesh::MeshData;

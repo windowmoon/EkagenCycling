@@ -221,11 +221,13 @@ fn prepare(path: &Path, context: &Context<'_>) -> Result<Prepared, String> {
         // Whether the parts and the limits suit this map data.
         let stats = world.building_stats();
         bevy::log::info!(
-            "buildings: {} outlines ({} of unknown kind); {} as parts; extruded: {} not rectangular, \
-             {} of the wrong size, {} of a kind without parts; {} left out on the road",
+            "buildings: {} outlines ({} of unknown kind); {} as one part, {} as several parts; \
+             extruded: {} not rectangular, {} of the wrong size, {} of a kind without parts; {} \
+             left out on the road",
             stats.outlines,
             stats.kind_unknown,
             stats.parts,
+            stats.tiled,
             stats.not_rectangular,
             stats.wrong_size,
             stats.no_part_of_kind,

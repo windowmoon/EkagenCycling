@@ -43,6 +43,19 @@ pub struct BuildingPart {
     /// The size of the base from front to back, in metres.
     pub depth_m: f64,
     pub height_m: f64,
+    /// The colours of the part's walls and roof, in linear RGB, for the
+    /// plain block that stands in for it far away.
+    pub wall: [f32; 3],
+    pub roof: [f32; 3],
+}
+
+/// How the buildings of a chunk are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuildingDetail {
+    /// Parts as placements, the rest extruded.
+    Parts,
+    /// Everything as plain blocks in one mesh: for buildings far away.
+    Blocks,
 }
 
 /// The numbers that decide how buildings are made.
@@ -60,6 +73,12 @@ pub struct BuildingSettings {
     /// How much more a part may be scaled along one side than along the
     /// other.
     pub max_stretch: f64,
+    /// The most parts a large rectangular outline may be filled with, side
+    /// by side. 1 turns this off.
+    pub max_tiles: usize,
+    /// The greatest factor a part may be scaled by when several fill an
+    /// outline.
+    pub tile_max_scale: f64,
     /// The height of one floor, in metres, for buildings whose floors are
     /// counted in the map data.
     pub level_height_m: f64,
@@ -82,6 +101,8 @@ impl Default for BuildingSettings {
             min_scale: 0.5,
             max_scale: 2.0,
             max_stretch: 1.6,
+            max_tiles: 40,
+            tile_max_scale: 1.5,
             level_height_m: 3.0,
             road_margin_m: 1.0,
             min_area_m2: 12.0,
@@ -240,8 +261,10 @@ pub struct BuildingStats {
     pub outlines: usize,
     /// Left out because they reach the road.
     pub on_the_road: usize,
-    /// Filled with a part.
+    /// Filled with one part.
     pub parts: usize,
+    /// Filled with several parts side by side.
+    pub tiled: usize,
     /// Extruded because the outline is not close to a rectangle.
     pub not_rectangular: usize,
     /// Extruded because there is no part of the building's kind.
@@ -252,10 +275,31 @@ pub struct BuildingStats {
     pub kind_unknown: usize,
 }
 
-/// How one building is made.
-enum Plan {
-    Part(BuildingPlacement),
-    Extruded { height_m: f64 },
+/// How a rectangular outline is filled with parts: a grid of the same
+/// part.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layout {
+    part: usize,
+    /// The number of parts along the long side of the outline and across
+    /// it.
+    along: usize,
+    across: usize,
+    scale_width: f64,
+    scale_depth: f64,
+    /// Whether the part's width runs along the long side of the outline.
+    width_along: bool,
+}
+
+/// One part of a building, in the world plane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cell {
+    part: usize,
+    center: [f64; 2],
+    /// The way the front faces, a unit vector (east, north).
+    front: [f64; 2],
+    scale_width: f64,
+    scale_depth: f64,
+    scale_height: f64,
 }
 
 impl World {
@@ -270,8 +314,10 @@ impl World {
     }
 
     /// The buildings of a terrain chunk, or `None` if it has none.
-    pub fn building_chunk(&self, id: ChunkId) -> Option<BuildingChunk> {
+    pub fn building_chunk(&self, id: ChunkId, detail: BuildingDetail) -> Option<BuildingChunk> {
         let indices = self.buildings.by_chunk.get(&id)?;
+        let settings = &self.settings.buildings;
+        let seed = self.settings.seed;
         let size = self.terrain_chunk_size_m();
         let (west, south) = (f64::from(id.x) * size, f64::from(id.y) * size);
         let origin = WorldPoint {
@@ -297,17 +343,87 @@ impl World {
                 (low.min(h), high.max(h))
             });
             let class = self.class_of(footprint);
-            match self.plan(footprint, class, floor_m, origin) {
-                Plan::Part(placement) => placements.push(placement),
-                Plan::Extruded { height_m } => extrude(
-                    &mut extruded,
-                    footprint,
-                    class,
-                    floor_m,
-                    top_ground_m + height_m,
-                    origin,
-                    self.settings.seed,
-                ),
+            let tagged_height_m = footprint.height_m.or(footprint
+                .levels
+                .map(|levels| levels * settings.level_height_m));
+            match self.layout(footprint, class) {
+                Ok(layout) => {
+                    for cell in self.cells(footprint, &layout, tagged_height_m) {
+                        let part = settings.parts[cell.part];
+                        match detail {
+                            BuildingDetail::Parts => {
+                                let base = WorldPoint {
+                                    east_m: cell.center[0],
+                                    north_m: cell.center[1],
+                                    up_m: floor_m,
+                                };
+                                placements.push(BuildingPlacement {
+                                    part: cell.part,
+                                    offset: base.relative_to(origin),
+                                    // Render axes: x east, z south.
+                                    yaw: cell.front[0].atan2(-cell.front[1]) as f32,
+                                    scale_width: cell.scale_width as f32,
+                                    scale_depth: cell.scale_depth as f32,
+                                    scale_height: cell.scale_height as f32,
+                                });
+                            }
+                            BuildingDetail::Blocks => {
+                                // A block the size of the part.
+                                let (front, side) = (cell.front, [cell.front[1], -cell.front[0]]);
+                                let half_width = part.width_m * cell.scale_width / 2.0;
+                                let half_depth = part.depth_m * cell.scale_depth / 2.0;
+                                let corner = |across: f64, forward: f64| {
+                                    [
+                                        cell.center[0] + side[0] * across + front[0] * forward,
+                                        cell.center[1] + side[1] * across + front[1] * forward,
+                                    ]
+                                };
+                                let ring = [
+                                    corner(-half_width, -half_depth),
+                                    corner(half_width, -half_depth),
+                                    corner(half_width, half_depth),
+                                    corner(-half_width, half_depth),
+                                ];
+                                extrude(
+                                    &mut extruded,
+                                    &ring,
+                                    part.wall.map(f64::from),
+                                    part.roof.map(f64::from),
+                                    floor_m,
+                                    floor_m + part.height_m * cell.scale_height,
+                                    origin,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let height_m = tagged_height_m.unwrap_or_else(|| {
+                        let vary = 0.85 + 0.3 * unit(hash(seed, footprint.id, 0, SALT_HEIGHT));
+                        default_height_m(class) * vary
+                    });
+                    let choice = hash(seed, footprint.id, 0, SALT_WALL);
+                    let wall = if class == BuildingClass::Industrial {
+                        INDUSTRIAL_WALLS[(choice % INDUSTRIAL_WALLS.len() as u64) as usize]
+                    } else {
+                        WALLS[(choice % WALLS.len() as u64) as usize]
+                    };
+                    // Windows only close up, and not on halls and sheds.
+                    let windows = (detail == BuildingDetail::Parts
+                        && class != BuildingClass::Industrial)
+                        .then_some(settings.level_height_m);
+                    extrude(
+                        &mut extruded,
+                        &footprint.ring,
+                        wall,
+                        ROOF,
+                        floor_m,
+                        top_ground_m + height_m,
+                        origin,
+                        windows,
+                    );
+                }
             }
         }
         if placements.is_empty() && extruded.indices.is_empty() {
@@ -360,14 +476,12 @@ impl World {
         }
     }
 
-    /// The parts an outline can be filled with: the index of each, with
-    /// the scale across its front and from front to back. Or why there
-    /// are none.
-    fn fitting_parts(
-        &self,
-        footprint: &Footprint,
-        class: BuildingClass,
-    ) -> Result<Vec<(usize, f64, f64)>, Misfit> {
+    /// How an outline is filled with parts, or why it cannot be.
+    ///
+    /// One part is tried first. A rectangle too large for any part is
+    /// filled with several of the same part side by side, as few as will
+    /// do.
+    fn layout(&self, footprint: &Footprint, class: BuildingClass) -> Result<Layout, Misfit> {
         let settings = &self.settings.buildings;
         let bounds = footprint.bounds;
         if footprint.area_m2 < settings.rectangularity * bounds.long_m * bounds.short_m {
@@ -389,38 +503,167 @@ impl World {
                 }
             }
         }
-        let mut any_of_kind = false;
-        for class in classes {
-            let fitting: Vec<(usize, f64, f64)> = settings
-                .parts
-                .iter()
-                .enumerate()
-                .filter(|(_, part)| part.class == class)
-                .filter_map(|(index, part)| {
-                    any_of_kind = true;
-                    let (scale_width, scale_depth) = if part.width_m >= part.depth_m {
-                        (bounds.long_m / part.width_m, bounds.short_m / part.depth_m)
-                    } else {
-                        (bounds.short_m / part.width_m, bounds.long_m / part.depth_m)
-                    };
-                    let in_range =
-                        |scale: f64| scale >= settings.min_scale && scale <= settings.max_scale;
-                    let stretch = (scale_width / scale_depth).max(scale_depth / scale_width);
-                    (in_range(scale_width)
-                        && in_range(scale_depth)
-                        && stretch <= settings.max_stretch)
-                        .then_some((index, scale_width, scale_depth))
-                })
-                .collect();
-            if !fitting.is_empty() {
-                return Ok(fitting);
+        if !settings
+            .parts
+            .iter()
+            .any(|part| classes.contains(&part.class))
+        {
+            return Err(Misfit::NoPartOfKind);
+        }
+
+        // Grids to try, fewest parts first.
+        let mut grids = vec![(1usize, 1usize)];
+        let mut tiled = Vec::new();
+        for along in 1..=settings.max_tiles {
+            for across in 1..=settings.max_tiles / along {
+                if along * across > 1 {
+                    tiled.push((along * across, along, across));
+                }
             }
         }
-        Err(if any_of_kind {
-            Misfit::WrongSize
+        tiled.sort_unstable();
+        grids.extend(tiled.into_iter().map(|(_, along, across)| (along, across)));
+
+        let pick = hash(self.settings.seed, footprint.id, 0, SALT_PART);
+        // A layout whose parts do not all face outwards, kept in case no
+        // better one turns up with up to twice as many parts.
+        let mut fallback: Option<Layout> = None;
+        for (along, across) in grids {
+            if fallback.is_some_and(|found| along * across > 2 * found.along * found.across) {
+                break;
+            }
+            let max_scale = if along * across == 1 {
+                settings.max_scale
+            } else {
+                settings.tile_max_scale
+            };
+            let size_along = bounds.long_m / along as f64;
+            let size_across = bounds.short_m / across as f64;
+            let (long_m, short_m) = (size_along.max(size_across), size_along.min(size_across));
+            for &class in &classes {
+                let fitting: Vec<(usize, f64, f64, bool)> = settings
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, part)| part.class == class)
+                    .filter_map(|(index, part)| {
+                        let wide = part.width_m >= part.depth_m;
+                        let (scale_width, scale_depth) = if wide {
+                            (long_m / part.width_m, short_m / part.depth_m)
+                        } else {
+                            (short_m / part.width_m, long_m / part.depth_m)
+                        };
+                        // A little slack, so that an outline exactly at a
+                        // limit is not turned away by rounding.
+                        let in_range = |scale: f64| {
+                            scale >= settings.min_scale - 1e-6 && scale <= max_scale + 1e-6
+                        };
+                        let stretch = (scale_width / scale_depth).max(scale_depth / scale_width);
+                        (in_range(scale_width)
+                            && in_range(scale_depth)
+                            && stretch <= settings.max_stretch + 1e-6)
+                            .then_some((index, scale_width, scale_depth, wide))
+                    })
+                    .collect();
+                if fitting.is_empty() {
+                    continue;
+                }
+                let (part, scale_width, scale_depth, wide) =
+                    fitting[(pick % fitting.len() as u64) as usize];
+                // The part's width runs along the longer side of its cell.
+                let width_along = wide == (size_along >= size_across);
+                let layout = Layout {
+                    part,
+                    along,
+                    across,
+                    scale_width,
+                    scale_depth,
+                    width_along,
+                };
+                // With at most two parts from front to back, every part
+                // has its front on the outside of the building.
+                let deep = if width_along { across } else { along };
+                if deep <= 2 {
+                    return Ok(layout);
+                }
+                fallback.get_or_insert(layout);
+                break;
+            }
+        }
+        if let Some(layout) = fallback {
+            return Ok(layout);
+        }
+        Err(Misfit::WrongSize)
+    }
+
+    /// The parts of a building laid out as `layout` says.
+    fn cells(
+        &self,
+        footprint: &Footprint,
+        layout: &Layout,
+        tagged_height_m: Option<f64>,
+    ) -> Vec<Cell> {
+        let settings = &self.settings.buildings;
+        let bounds = footprint.bounds;
+        let part = settings.parts[layout.part];
+        let across_axis = [-bounds.axis[1], bounds.axis[0]];
+        // The front is along the part's depth.
+        let (front, half_depth) = if layout.width_along {
+            (across_axis, bounds.short_m / 2.0)
         } else {
-            Misfit::NoPartOfKind
-        })
+            (bounds.axis, bounds.long_m / 2.0)
+        };
+        // The building as a whole faces the road if it is near, otherwise
+        // either way.
+        let road_distance = |sign: f64| {
+            let point = [
+                bounds.center[0] + sign * front[0] * half_depth,
+                bounds.center[1] + sign * front[1] * half_depth,
+            ];
+            self.road
+                .nearest_within(point, 150.0)
+                .map(|nearest| nearest.distance_m)
+        };
+        let flip = match (road_distance(1.0), road_distance(-1.0)) {
+            (Some(ahead), Some(behind)) if ahead != behind => behind < ahead,
+            _ => hash(self.settings.seed, footprint.id, 0, SALT_FACING) & 1 == 1,
+        };
+        let facing = if flip { -1.0 } else { 1.0 };
+
+        let scale_height = match tagged_height_m {
+            Some(height_m) => height_m / part.height_m,
+            None => (layout.scale_width * layout.scale_depth).sqrt(),
+        };
+        let mut cells = Vec::with_capacity(layout.along * layout.across);
+        for row in 0..layout.across {
+            for column in 0..layout.along {
+                let along_m = ((column as f64 + 0.5) / layout.along as f64 - 0.5) * bounds.long_m;
+                let across_m = ((row as f64 + 0.5) / layout.across as f64 - 0.5) * bounds.short_m;
+                // Parts off the middle line face outwards.
+                let forward_m = if layout.width_along {
+                    across_m
+                } else {
+                    along_m
+                };
+                let sign = if forward_m.abs() > 1e-6 {
+                    forward_m.signum()
+                } else {
+                    facing
+                };
+                cells.push(Cell {
+                    part: layout.part,
+                    center: [
+                        bounds.center[0] + bounds.axis[0] * along_m + across_axis[0] * across_m,
+                        bounds.center[1] + bounds.axis[1] * along_m + across_axis[1] * across_m,
+                    ],
+                    front: [front[0] * sign, front[1] * sign],
+                    scale_width: layout.scale_width,
+                    scale_depth: layout.scale_depth,
+                    scale_height,
+                });
+            }
+        }
+        cells
     }
 
     /// How the buildings of the whole world are made, for the log: it
@@ -433,8 +676,9 @@ impl World {
                 stats.on_the_road += 1;
                 continue;
             }
-            match self.fitting_parts(footprint, self.class_of(footprint)) {
-                Ok(_) => stats.parts += 1,
+            match self.layout(footprint, self.class_of(footprint)) {
+                Ok(layout) if layout.along * layout.across == 1 => stats.parts += 1,
+                Ok(_) => stats.tiled += 1,
                 Err(Misfit::NotRectangular) => stats.not_rectangular += 1,
                 Err(Misfit::NoPartOfKind) => stats.no_part_of_kind += 1,
                 Err(Misfit::WrongSize) => stats.wrong_size += 1,
@@ -444,80 +688,6 @@ impl World {
             }
         }
         stats
-    }
-
-    fn plan(
-        &self,
-        footprint: &Footprint,
-        class: BuildingClass,
-        floor_m: f64,
-        origin: WorldPoint,
-    ) -> Plan {
-        let settings = &self.settings.buildings;
-        let seed = self.settings.seed;
-        let bounds = footprint.bounds;
-        let tagged_height_m = footprint.height_m.or(footprint
-            .levels
-            .map(|levels| levels * settings.level_height_m));
-
-        let fitting = self.fitting_parts(footprint, class).unwrap_or_default();
-
-        if fitting.is_empty() {
-            let height_m = tagged_height_m.unwrap_or_else(|| {
-                let vary = 0.85 + 0.3 * unit(hash(seed, footprint.id, 0, SALT_HEIGHT));
-                default_height_m(class) * vary
-            });
-            return Plan::Extruded { height_m };
-        }
-
-        let pick = hash(seed, footprint.id, 0, SALT_PART) % fitting.len() as u64;
-        let (index, scale_width, scale_depth) = fitting[pick as usize];
-        let part = settings.parts[index];
-
-        // The front is along the part's depth: the short side of the
-        // outline if the part is wider than deep, the long side otherwise.
-        let across = [-bounds.axis[1], bounds.axis[0]];
-        let (mut front, half_depth) = if part.width_m >= part.depth_m {
-            (across, bounds.short_m / 2.0)
-        } else {
-            (bounds.axis, bounds.long_m / 2.0)
-        };
-        // Face the road if it is near, otherwise either way.
-        let road_distance = |sign: f64| {
-            let point = [
-                bounds.center[0] + sign * front[0] * half_depth,
-                bounds.center[1] + sign * front[1] * half_depth,
-            ];
-            self.road
-                .nearest_within(point, 150.0)
-                .map(|nearest| nearest.distance_m)
-        };
-        let flip = match (road_distance(1.0), road_distance(-1.0)) {
-            (Some(ahead), Some(behind)) if ahead != behind => behind < ahead,
-            _ => hash(seed, footprint.id, 0, SALT_FACING) & 1 == 1,
-        };
-        if flip {
-            front = [-front[0], -front[1]];
-        }
-
-        let scale_height = match tagged_height_m {
-            Some(height_m) => height_m / part.height_m,
-            None => (scale_width * scale_depth).sqrt(),
-        };
-        let base = WorldPoint {
-            east_m: bounds.center[0],
-            north_m: bounds.center[1],
-            up_m: floor_m,
-        };
-        Plan::Part(BuildingPlacement {
-            part: index,
-            offset: base.relative_to(origin),
-            // Render axes: x east, z south.
-            yaw: front[0].atan2(-front[1]) as f32,
-            scale_width: scale_width as f32,
-            scale_depth: scale_depth as f32,
-            scale_height: scale_height as f32,
-        })
     }
 }
 
@@ -545,23 +715,22 @@ const INDUSTRIAL_WALLS: [[f64; 3]; 3] =
     [[0.55, 0.60, 0.64], [0.62, 0.60, 0.55], [0.48, 0.52, 0.50]];
 const ROOF: [f64; 3] = [0.20, 0.21, 0.23];
 
-/// Adds an extruded building to `mesh`: walls from a metre below the floor
-/// to `top_m`, and a flat roof.
+/// The colour of window bands, in linear RGB.
+const GLASS: [f64; 3] = [0.07, 0.10, 0.15];
+
+/// Adds an extruded outline to `mesh`: walls from a metre below the floor
+/// to `top_m`, and a flat roof. `ring` runs counter-clockwise. With
+/// `windows`, each floor of that height gets a dark band along every wall.
 fn extrude(
     mesh: &mut MeshData,
-    footprint: &Footprint,
-    class: BuildingClass,
+    ring: &[[f64; 2]],
+    wall: [f64; 3],
+    roof: [f64; 3],
     floor_m: f64,
     top_m: f64,
     origin: WorldPoint,
-    seed: u64,
+    windows: Option<f64>,
 ) {
-    let choice = hash(seed, footprint.id, 0, SALT_WALL);
-    let wall = if class == BuildingClass::Industrial {
-        INDUSTRIAL_WALLS[(choice % INDUSTRIAL_WALLS.len() as u64) as usize]
-    } else {
-        WALLS[(choice % WALLS.len() as u64) as usize]
-    };
     let color = |rgb: [f64; 3]| [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, 1.0];
     let at = |corner: [f64; 2], up_m: f64| {
         WorldPoint {
@@ -571,7 +740,6 @@ fn extrude(
         }
         .relative_to(origin)
     };
-    let ring = &footprint.ring;
 
     // Walls. The ring runs counter-clockwise, so the outside of the edge
     // from `a` to `b` is to its right.
@@ -582,19 +750,46 @@ fn extrude(
         if length <= 0.0 {
             continue;
         }
+        let (out_east, out_north) = (north / length, -east / length);
         // Outward, in render axes (x east, z south).
-        let normal = [(north / length) as f32, 0.0, (east / length) as f32];
+        let normal = [out_east as f32, 0.0, -out_north as f32];
         let bottom_m = floor_m - 1.0;
         // Counter-clockwise seen from outside.
         let corners = [at(a, bottom_m), at(b, bottom_m), at(b, top_m), at(a, top_m)];
         let first = corners.map(|corner| mesh.push_vertex(corner, normal, color(wall)))[0];
         mesh.push_quad(first, first + 1, first + 2, first + 3);
+
+        // Windows: a band per floor, just proud of the wall, clear of the
+        // corners.
+        let Some(level_m) = windows else {
+            continue;
+        };
+        const MARGIN_M: f64 = 0.8;
+        if length < 2.0 * MARGIN_M + 1.0 {
+            continue;
+        }
+        let along = MARGIN_M / length;
+        let proud = |point: [f64; 2]| [point[0] + out_east * 0.04, point[1] + out_north * 0.04];
+        let left = proud([a[0] + east * along, a[1] + north * along]);
+        let right = proud([b[0] - east * along, b[1] - north * along]);
+        let mut sill_m = floor_m + 0.9;
+        while sill_m + 1.3 <= top_m - 0.4 {
+            let corners = [
+                at(left, sill_m),
+                at(right, sill_m),
+                at(right, sill_m + 1.3),
+                at(left, sill_m + 1.3),
+            ];
+            let first = corners.map(|corner| mesh.push_vertex(corner, normal, color(GLASS)))[0];
+            mesh.push_quad(first, first + 1, first + 2, first + 3);
+            sill_m += level_m.max(2.0);
+        }
     }
 
     // Roof.
     let first = mesh.positions.len() as u32;
     for &corner in ring {
-        mesh.push_vertex(at(corner, top_m), [0.0, 1.0, 0.0], color(ROOF));
+        mesh.push_vertex(at(corner, top_m), [0.0, 1.0, 0.0], color(roof));
     }
     for [a, b, c] in triangulate(ring) {
         mesh.indices
@@ -768,6 +963,8 @@ mod tests {
         width_m: 10.0,
         depth_m: 7.0,
         height_m: 6.0,
+        wall: [0.9, 0.9, 0.9],
+        roof: [0.1, 0.5, 0.3],
     };
 
     fn settings_with(parts: Vec<BuildingPart>) -> WorldSettings {
@@ -791,7 +988,10 @@ mod tests {
 
     fn chunk_of(world: &World, east_m: f64, north_m: f64) -> BuildingChunk {
         world
-            .building_chunk(world.terrain_chunk_at(east_m, north_m))
+            .building_chunk(
+                world.terrain_chunk_at(east_m, north_m),
+                BuildingDetail::Parts,
+            )
             .expect("the chunk has buildings")
     }
 
@@ -891,14 +1091,28 @@ mod tests {
                     ),
                 ]
             },
-            settings_with(vec![HOUSE]),
+            WorldSettings {
+                buildings: BuildingSettings {
+                    parts: vec![HOUSE],
+                    max_tiles: 1,
+                    ..BuildingSettings::default()
+                },
+                ..WorldSettings::default()
+            },
         );
         let chunk = chunk_of(&world, 34.0, 105.0);
         assert!(chunk.placements.is_empty());
         let mesh = chunk.extruded.expect("extruded buildings");
-        // Walls: two triangles per edge. Roofs: corners minus two.
-        let triangles = (6 * 2 + 4) + (4 * 2 + 2) + (4 * 2 + 2);
-        assert_eq!(mesh.triangle_count(), triangles);
+        // Walls: two triangles per edge. Roofs: corners minus two. The
+        // rest are window bands.
+        let plain = (6 * 2 + 4) + (4 * 2 + 2) + (4 * 2 + 2);
+        assert!(mesh.triangle_count() > plain, "no windows");
+        let glass = mesh
+            .colors
+            .iter()
+            .filter(|color| color[0] < 0.1 && color[2] > color[0])
+            .count();
+        assert_eq!(mesh.triangle_count(), plain + glass / 2);
 
         // Every triangle faces the way its vertices say, and roofs face up.
         for (triangle, normal) in mesh
@@ -993,7 +1207,11 @@ mod tests {
         );
         for x in -2..2 {
             for y in -2..4 {
-                assert!(world.building_chunk(ChunkId { x, y }).is_none());
+                assert!(
+                    world
+                        .building_chunk(ChunkId { x, y }, BuildingDetail::Parts)
+                        .is_none()
+                );
             }
         }
     }
@@ -1172,9 +1390,10 @@ mod tests {
                 outlines: 6,
                 on_the_road: 1,
                 parts: 2,
+                tiled: 1,
                 not_rectangular: 1,
                 no_part_of_kind: 1,
-                wrong_size: 1,
+                wrong_size: 0,
                 kind_unknown: 1,
             }
         );
@@ -1206,11 +1425,140 @@ mod tests {
     }
 
     #[test]
+    fn a_large_rectangle_is_filled_with_several_parts() {
+        let terrace = BuildingPart {
+            width_m: 12.0,
+            depth_m: 10.0,
+            ..HOUSE
+        };
+        // 45 m along the road, 20 m deep: far too large for one part.
+        let world = world_with(
+            |projection| {
+                vec![building(
+                    projection,
+                    1,
+                    BuildingClass::House,
+                    &box_at([40.0, 100.0], 20.0, 45.0),
+                )]
+            },
+            settings_with(vec![terrace]),
+        );
+        let chunk = chunk_of(&world, 50.0, 122.0);
+        assert!(chunk.extruded.is_none());
+        // As few parts as will do: two rows of three, each 15 m wide and
+        // 10 m deep.
+        assert_eq!(chunk.placements.len(), 6);
+        for placement in &chunk.placements {
+            assert!((placement.scale_width - 1.25).abs() < 1e-3, "{placement:?}");
+            assert!((placement.scale_depth - 1.0).abs() < 1e-3, "{placement:?}");
+        }
+        // The parts are spread over the outline: their middles average to
+        // its middle, and no two share a place.
+        let middle = WorldPoint {
+            east_m: 50.0,
+            north_m: 122.5,
+            up_m: chunk.origin.up_m,
+        }
+        .relative_to(chunk.origin);
+        let mean = |axis: usize| chunk.placements.iter().map(|p| p.offset[axis]).sum::<f32>() / 6.0;
+        assert!((mean(0) - middle[0]).abs() < 0.1 && (mean(2) - middle[2]).abs() < 0.1);
+        for (index, a) in chunk.placements.iter().enumerate() {
+            for b in &chunk.placements[index + 1..] {
+                let apart = (a.offset[0] - b.offset[0]).hypot(a.offset[2] - b.offset[2]);
+                assert!(apart > 9.9, "{apart} m apart");
+            }
+        }
+        // The two rows face away from each other, east and west.
+        let facing = |sine: f32| {
+            chunk
+                .placements
+                .iter()
+                .filter(|placement| (placement.yaw.sin() - sine).abs() < 0.01)
+                .count()
+        };
+        assert_eq!((facing(-1.0), facing(1.0)), (3, 3));
+
+        // A layout is the same every time.
+        let footprint = &world.buildings.footprints[0];
+        assert_eq!(
+            world.layout(footprint, BuildingClass::House),
+            world.layout(footprint, BuildingClass::House)
+        );
+    }
+
+    #[test]
+    fn far_away_every_building_is_a_block() {
+        let world = world_with(
+            |projection| {
+                vec![
+                    building(
+                        projection,
+                        1,
+                        BuildingClass::House,
+                        &box_at([30.0, 100.0], 8.0, 11.0),
+                    ),
+                    building(
+                        projection,
+                        2,
+                        BuildingClass::Office,
+                        &box_at([60.0, 100.0], 20.0, 20.0),
+                    ),
+                ]
+            },
+            settings_with(vec![HOUSE]),
+        );
+        let id = world.terrain_chunk_at(34.0, 105.0);
+        let near = world.building_chunk(id, BuildingDetail::Parts).unwrap();
+        let far = world.building_chunk(id, BuildingDetail::Blocks).unwrap();
+        assert_eq!(near.placements.len(), 1);
+        assert!(far.placements.is_empty());
+        let mesh = far.extruded.unwrap();
+        // Two plain boxes: four walls and a roof each, no windows.
+        assert_eq!(mesh.triangle_count(), 2 * (4 * 2 + 2));
+        for (triangle, normal) in mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(mesh.face_normals())
+        {
+            let stated = mesh.normals[triangle[0] as usize];
+            let dot = normal[0] * stated[0] + normal[1] * stated[1] + normal[2] * stated[2];
+            assert!(dot > 0.0, "triangle {triangle:?} faces the wrong way");
+        }
+        // The house's block has the part's colours and its size: 11 m ×
+        // 8 m, and as tall as the scaled part.
+        let roof = [0.1f32, 0.5, 0.3, 1.0];
+        let house_roof: Vec<[f32; 3]> = mesh
+            .positions
+            .iter()
+            .zip(&mesh.colors)
+            .filter(|(_, color)| **color == roof)
+            .map(|(position, _)| *position)
+            .collect();
+        assert_eq!(house_roof.len(), 4);
+        let span = |axis: usize| {
+            let values = house_roof.iter().map(|position| position[axis]);
+            values.clone().fold(f32::MIN, f32::max) - values.fold(f32::MAX, f32::min)
+        };
+        assert!((span(0) - 8.0).abs() < 0.05 && (span(2) - 11.0).abs() < 0.05);
+        let top = house_roof[0][1] - near.placements[0].offset[1];
+        assert!(
+            (top - 6.0 * near.placements[0].scale_height).abs() < 0.05,
+            "{top}"
+        );
+    }
+
+    #[test]
     fn a_world_without_buildings_has_none() {
         let route = straight_route(2000.0, 0.0);
         let world = world(&route, flat_terrain(100.0));
         assert!(!world.has_buildings());
-        assert!(world.building_chunk(ChunkId { x: 0, y: 0 }).is_none());
+        assert!(
+            world
+                .building_chunk(ChunkId { x: 0, y: 0 }, BuildingDetail::Parts)
+                .is_none()
+        );
     }
 
     #[test]

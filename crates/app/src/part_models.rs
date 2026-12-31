@@ -153,14 +153,23 @@ impl BuildingModels {
                 .load_mesh(directory, part)
                 .map_err(|error| error.to_string())?;
             let (low, high) = mesh.bounds();
+            // The colours of the block that stands in for the model far
+            // away: its walls are what faces sideways, its roof what faces
+            // up in the upper half.
+            let walls = mean_color(&mesh, |_, normal| normal[1].abs() < 0.5);
+            let roof = mean_color(&mesh, |position, normal| {
+                normal[1] >= 0.5 && position[1] >= high[1] / 2.0
+            });
             models.push(BuildingModel {
-                mesh,
                 part: BuildingPart {
                     class,
                     width_m: f64::from(part.width_m),
                     depth_m: f64::from(part.depth_m),
                     height_m: f64::from(part.height_m),
+                    wall: walls.unwrap_or([0.7, 0.7, 0.7]),
+                    roof: roof.or(walls).unwrap_or([0.3, 0.3, 0.3]),
                 },
+                mesh,
                 front: part.front,
                 center: [(low[0] + high[0]) / 2.0, (low[2] + high[2]) / 2.0],
             });
@@ -193,6 +202,22 @@ impl BuildingModels {
     pub fn parts(&self) -> Vec<BuildingPart> {
         self.models.iter().map(|model| model.part).collect()
     }
+}
+
+/// The average colour of the vertices of a mesh that `wanted` picks by
+/// position and normal.
+fn mean_color(mesh: &PartMesh, wanted: impl Fn([f32; 3], [f32; 3]) -> bool) -> Option<[f32; 3]> {
+    let mut sum = [0.0f32; 3];
+    let mut count = 0.0f32;
+    for ((position, normal), color) in mesh.positions.iter().zip(&mesh.normals).zip(&mesh.colors) {
+        if wanted(*position, *normal) {
+            for channel in 0..3 {
+                sum[channel] += color[channel];
+            }
+            count += 1.0;
+        }
+    }
+    (count > 0.0).then(|| sum.map(|value| value / count))
 }
 
 /// A part of a tree model, told by where its vertices are.
@@ -305,6 +330,18 @@ mod tests {
             let (low, high) = model.mesh.bounds();
             assert!((high[0] - model.center[0] - (model.center[0] - low[0])).abs() < 1e-3);
         }
+        // The colours for the distant blocks are colours, not defaults.
+        for part in models.parts() {
+            for channel in part.wall.into_iter().chain(part.roof) {
+                assert!((0.0..=1.0).contains(&channel));
+            }
+        }
+        let roofs: std::collections::BTreeSet<[u32; 3]> = models
+            .parts()
+            .iter()
+            .map(|part| part.roof.map(|channel| (channel * 100.0) as u32))
+            .collect();
+        assert!(roofs.len() > 5, "the roofs are all alike");
         assert!(BuildingModels::load(Path::new("/nonexistent")).is_err());
     }
 

@@ -33,8 +33,8 @@ use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use ekagen_parts::{Front, PartMesh};
 use ekagen_worldgen::{
-    BuildingChunk as BuildingPlan, BuildingPlacement, ChunkId, MeshData, TreePlacement, World,
-    WorldPoint,
+    BuildingChunk as BuildingPlan, BuildingDetail, BuildingPlacement, ChunkId, MeshData,
+    TreePlacement, World, WorldPoint,
 };
 
 use crate::part_models::{BuildingModels, TreeModels};
@@ -63,6 +63,10 @@ const TREE_LEVEL_DISTANCES_M: [f64; 4] = [250.0, 600.0, 1100.0, 2000.0];
 /// How far buildings are drawn, in metres, if the draw distance is not
 /// shorter. Beyond it a town is only the colour of its ground.
 const BUILDING_RANGE_M: f64 = 2000.0;
+
+/// How far buildings are drawn in full, in metres: parts as models, and
+/// windows on the rest. Farther away every building is a plain block.
+const BUILDING_DETAIL_RANGE_M: f64 = 600.0;
 
 /// For how long after the world view did something a slow frame is put
 /// down to it, in seconds. What is put on screen in one frame reaches the
@@ -192,7 +196,7 @@ enum Job {
     /// The trees of a chunk at a level of detail, as models or as one mesh
     /// of simple shapes.
     Trees(ChunkId, usize, bool),
-    Buildings(ChunkId),
+    Buildings(ChunkId, BuildingDetail),
 }
 
 /// What a background thread built.
@@ -305,10 +309,13 @@ struct ChunkLoader {
     building_meshes: Option<BuildingMeshes>,
 }
 
-enum BuildingState {
-    Pending,
-    /// On screen. `None` for a chunk without buildings.
-    Loaded(Option<Entity>),
+/// The buildings of one chunk.
+struct BuildingState {
+    /// The detail on screen and its entity. The entity is `None` for a
+    /// chunk without buildings.
+    shown: Option<(BuildingDetail, Option<Entity>)>,
+    /// The detail that has been asked for and not yet arrived.
+    pending: Option<BuildingDetail>,
 }
 
 enum TerrainState {
@@ -341,7 +348,7 @@ impl ChunkLoader {
         let buildings = self
             .buildings
             .values()
-            .filter(|state| matches!(state, BuildingState::Pending))
+            .filter(|state| state.pending.is_some())
             .count();
         terrain + trees + buildings
     }
@@ -586,7 +593,9 @@ fn start_world(
                         Job::Trees(id, level, false) => {
                             Product::Mesh(world.vegetation_chunk_mesh(id, level))
                         }
-                        Job::Buildings(id) => Product::Buildings(world.building_chunk(id)),
+                        Job::Buildings(id, detail) => {
+                            Product::Buildings(world.building_chunk(id, detail))
+                        }
                     };
                     if results.send(Built { job, product }).is_err() {
                         return;
@@ -739,19 +748,37 @@ fn request_chunks(
             if keep.contains(id) {
                 return true;
             }
-            if let BuildingState::Loaded(Some(entity)) = state {
-                commands.entity(*entity).despawn();
+            if let Some((_, Some(entity))) = state.shown {
+                commands.entity(entity).despawn();
                 work.removed += 1;
             }
             false
         });
         for id in near(range) {
-            if loader.buildings.contains_key(&id) {
+            // The distance from the rider to the nearest part of the chunk.
+            let (west, south) = (f64::from(id.x) * chunk_size, f64::from(id.y) * chunk_size);
+            let nearest_east = rider.east_m.clamp(west, west + chunk_size);
+            let nearest_north = rider.north_m.clamp(south, south + chunk_size);
+            let chunk_distance = (nearest_east - rider.east_m).hypot(nearest_north - rider.north_m);
+            let wanted = if chunk_distance <= BUILDING_DETAIL_RANGE_M {
+                BuildingDetail::Parts
+            } else {
+                BuildingDetail::Blocks
+            };
+            let state = loader.buildings.entry(id).or_insert(BuildingState {
+                shown: None,
+                pending: None,
+            });
+            let shown = state.shown.map(|(detail, _)| detail);
+            if shown == Some(wanted) || state.pending == Some(wanted) {
                 continue;
             }
             missing += 1;
-            if pending < MAX_PENDING_CHUNKS && loader.jobs.send(Job::Buildings(id)).is_ok() {
-                loader.buildings.insert(id, BuildingState::Pending);
+            if state.pending.is_none()
+                && pending < MAX_PENDING_CHUNKS
+                && loader.jobs.send(Job::Buildings(id, wanted)).is_ok()
+            {
+                state.pending = Some(wanted);
                 pending += 1;
             }
         }
@@ -860,13 +887,21 @@ fn receive_chunks(
                 loader.terrain.insert(id, TerrainState::Loaded(entity));
                 shown += 1;
             }
-            Job::Buildings(id) => {
-                if !matches!(loader.buildings.get(&id), Some(BuildingState::Pending)) {
+            Job::Buildings(id, detail) => {
+                let Some(state) = loader.buildings.get_mut(&id) else {
+                    continue; // The chunk went out of range meanwhile.
+                };
+                if state.pending != Some(detail) {
                     continue;
                 }
+                state.pending = None;
                 let Product::Buildings(plan) = product else {
                     continue;
                 };
+                // Replace what is shown so far.
+                if let Some((_, Some(old))) = state.shown {
+                    commands.entity(old).despawn();
+                }
                 let entity = plan.map(|plan| {
                     let parent = commands
                         .spawn((
@@ -904,7 +939,9 @@ fn receive_chunks(
                     }
                     parent
                 });
-                loader.buildings.insert(id, BuildingState::Loaded(entity));
+                if let Some(state) = loader.buildings.get_mut(&id) {
+                    state.shown = Some((detail, entity));
+                }
                 shown += 1;
             }
             Job::Trees(id, level, _) => {
@@ -1560,18 +1597,30 @@ mod tests {
     fn buildings_are_drawn_as_parts_and_as_extruded_outlines() {
         let world = town_world();
         assert!(world.has_buildings());
-        let mut app = test_app(Arc::clone(&world), 1000.0);
+        // From the far end of the town: the houses stretch from 100 m to
+        // 1300 m behind the rider.
+        let mut app = test_app(Arc::clone(&world), 1600.0);
         app.insert_resource(BuildingModelSet(Some(
             crate::part_models::test_support::bundled_buildings(),
         )));
-        app.insert_resource(DrawDistance { metres: 1000.0 });
+        app.insert_resource(DrawDistance { metres: 2000.0 });
         run_until_ready(&mut app);
 
-        // The houses are parts: 120 of them, all within range.
+        // The houses near the rider are parts; those in chunks more than
+        // 600 m away are plain blocks.
         let parts = count::<PartBuilding>(&mut app);
-        assert_eq!(parts, 120);
+        assert!((40..100).contains(&parts), "{parts} parts");
         let chunks = count::<BuildingChunk>(&mut app);
-        assert!((3..=12).contains(&chunks), "{chunks} building chunks");
+        assert!((4..=16).contains(&chunks), "{chunks} building chunks");
+        let rider = world.pose_at(1600.0).position;
+        let detail_at = |app: &App, north_m: f64| {
+            let id = world.terrain_chunk_at(rider.east_m + 28.0, rider.north_m + north_m);
+            app.world().resource::<ChunkLoader>().buildings[&id]
+                .shown
+                .map(|(detail, _)| detail)
+        };
+        assert_eq!(detail_at(&app, -200.0), Some(BuildingDetail::Parts));
+        assert_eq!(detail_at(&app, -1250.0), Some(BuildingDetail::Blocks));
 
         // Each part stands upright in a building chunk, at a sensible size.
         let mut query = app
@@ -1588,8 +1637,8 @@ mod tests {
                 assert!((0.5..=2.0).contains(&scale), "{:?}", transform.scale);
             }
         }
-        // The hall is extruded: one chunk has a mesh child that is not a
-        // part.
+        // The hall is extruded, and the distant chunk is one mesh of
+        // blocks: two chunks have a mesh child that is not a part.
         let mut meshes = app
             .world_mut()
             .query_filtered::<&ChildOf, (With<Mesh3d>, Without<PartBuilding>, Without<ModelTree>)>(
@@ -1598,7 +1647,18 @@ mod tests {
             .iter(app.world())
             .filter(|parent| app.world().get::<BuildingChunk>(parent.0).is_some())
             .count();
-        assert_eq!(extruded, 1);
+        assert!(extruded >= 2, "{extruded} meshes");
+
+        // As the rider approaches the first rows, their blocks become
+        // parts.
+        app.world_mut().resource_mut::<RideView>().distance_m = 400.0;
+        run_until_ready(&mut app);
+        let first_row = world.terrain_chunk_at(rider.east_m + 28.0, rider.north_m - 1250.0);
+        let loader = app.world().resource::<ChunkLoader>();
+        assert_eq!(
+            loader.buildings[&first_row].shown.map(|(detail, _)| detail),
+            Some(BuildingDetail::Parts)
+        );
 
         // Far from the town, the buildings are gone.
         app.world_mut().resource_mut::<RideView>().distance_m = 3000.0;
