@@ -57,9 +57,10 @@ const SLOW_FRAME_MIN_S: f64 = 0.025;
 /// no trees are drawn.
 const TREE_LEVEL_DISTANCES_M: [f64; 3] = [250.0, 600.0, 1100.0];
 
-/// The number of levels of detail, counted from the nearest, at which trees
-/// are drawn as models. Beyond them trees are simple shapes.
-const MODEL_TREE_LEVELS: usize = 1;
+/// For how long after the world view did something a slow frame is put
+/// down to it, in seconds. What is put on screen in one frame reaches the
+/// GPU in the frames after it.
+const RECENT_WORK_S: f64 = 0.5;
 
 pub struct WorldViewPlugin;
 
@@ -69,12 +70,14 @@ impl Plugin for WorldViewPlugin {
             .init_resource::<DrawDistance>()
             .init_resource::<FrameWork>()
             .init_resource::<TreeModelSet>()
+            .init_resource::<TreeModelRange>()
             .add_systems(Startup, spawn_camera_and_light)
             .add_systems(
                 Update,
                 (
                     start_world,
                     change_draw_distance,
+                    change_tree_model_range,
                     request_chunks,
                     receive_chunks,
                     place_everything,
@@ -112,6 +115,31 @@ impl Default for DrawDistance {
 #[derive(Resource, Default)]
 pub struct TreeModelSet(pub Option<Arc<TreeModels>>);
 
+/// How far trees are drawn as models: the number of levels of detail,
+/// counted from the nearest, whose trees are models (see
+/// [`TREE_LEVEL_DISTANCES_M`]). Beyond them trees are simple shapes. This
+/// will become part of the quality settings (spec 5.9).
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeModelRange {
+    pub levels: usize,
+}
+
+impl TreeModelRange {
+    /// The distance up to which trees are models, in metres.
+    pub fn metres(self) -> f64 {
+        match self.levels {
+            0 => 0.0,
+            levels => TREE_LEVEL_DISTANCES_M[levels.min(TREE_LEVEL_DISTANCES_M.len()) - 1],
+        }
+    }
+}
+
+impl Default for TreeModelRange {
+    fn default() -> Self {
+        Self { levels: 2 }
+    }
+}
+
 /// Where in the world an entity belongs. Its `Transform` is derived from
 /// this every frame.
 #[derive(Component)]
@@ -138,8 +166,9 @@ struct ModelTree;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
     Terrain(ChunkId),
-    /// The trees of a chunk at a level of detail.
-    Trees(ChunkId, usize),
+    /// The trees of a chunk at a level of detail, as models or as one mesh
+    /// of simple shapes.
+    Trees(ChunkId, usize, bool),
 }
 
 /// What a background thread built.
@@ -233,6 +262,12 @@ struct FrameWork {
     shown: usize,
     /// Chunks taken off screen this frame.
     removed: usize,
+    /// Trees put on screen as models this frame.
+    trees_shown: usize,
+    /// What was done in the frames of the last [`RECENT_WORK_S`]: the time
+    /// in seconds since the start, then chunks shown, chunks removed and
+    /// model trees shown.
+    recent: std::collections::VecDeque<(f64, usize, usize, usize)>,
     /// A running average of the frame time, in seconds.
     average_s: f64,
     /// When a slow frame was last noted, in seconds since the start.
@@ -435,10 +470,10 @@ fn start_world(
                     };
                     let product = match job {
                         Job::Terrain(id) => Product::Mesh(Some(world.terrain_chunk_mesh(id))),
-                        Job::Trees(id, level) if model_trees && level < MODEL_TREE_LEVELS => {
+                        Job::Trees(id, level, true) => {
                             Product::Trees(world.vegetation_chunk_trees(id, level))
                         }
-                        Job::Trees(id, level) => {
+                        Job::Trees(id, level, false) => {
                             Product::Mesh(world.vegetation_chunk_mesh(id, level))
                         }
                     };
@@ -495,6 +530,37 @@ fn change_draw_distance(
     }
 }
 
+/// F5, F6 and F7 switch how far trees are drawn as models: to the first,
+/// the second or the third of the tree distances. For trying out on the
+/// test machines until there are quality settings.
+fn change_tree_model_range(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut range: ResMut<TreeModelRange>,
+    loader: Option<ResMut<ChunkLoader>>,
+) {
+    let chosen = [(KeyCode::F5, 1), (KeyCode::F6, 2), (KeyCode::F7, 3)]
+        .into_iter()
+        .find(|(key, _)| keys.just_pressed(*key))
+        .map(|(_, levels)| levels);
+    let Some(levels) = chosen else {
+        return;
+    };
+    if levels == range.levels {
+        return;
+    }
+    range.levels = levels;
+    info!("tree models up to {:.0} m", range.metres());
+    // Take all trees off screen; they are asked for again in the new form.
+    if let Some(mut loader) = loader {
+        for (_, state) in loader.trees.drain() {
+            if let Some((_, Some(entity))) = state.shown {
+                commands.entity(entity).despawn();
+            }
+        }
+    }
+}
+
 /// Asks for the terrain and the trees that have come into range and
 /// removes what has gone out of it.
 fn request_chunks(
@@ -502,6 +568,7 @@ fn request_chunks(
     view: Option<Res<RideView>>,
     loader: Option<ResMut<ChunkLoader>>,
     distance: Res<DrawDistance>,
+    tree_model_range: Res<TreeModelRange>,
     mut ready: ResMut<WorldReady>,
     mut work: ResMut<FrameWork>,
 ) {
@@ -547,6 +614,12 @@ fn request_chunks(
     }
 
     // --- Trees ---
+    let model_levels = if loader.tree_meshes.is_some() {
+        tree_model_range.levels
+    } else {
+        0
+    };
+    let as_models = |level: usize| level < model_levels;
     if world.has_landcover() {
         let tree_range = TREE_LEVEL_DISTANCES_M[TREE_LEVEL_DISTANCES_M.len() - 1];
         let keep: HashSet<ChunkId> = near(tree_range + chunk_size).into_iter().collect();
@@ -582,7 +655,10 @@ fn request_chunks(
             // for once the pending one has arrived.
             if state.pending.is_none()
                 && pending < MAX_PENDING_CHUNKS
-                && loader.jobs.send(Job::Trees(id, wanted)).is_ok()
+                && loader
+                    .jobs
+                    .send(Job::Trees(id, wanted, as_models(wanted)))
+                    .is_ok()
             {
                 state.pending = Some(wanted);
                 pending += 1;
@@ -612,6 +688,7 @@ fn receive_chunks(
         results.try_iter().collect()
     };
     let mut shown = 0;
+    let mut trees_shown = 0;
     for Built { job, product } in built {
         match job {
             Job::Terrain(id) => {
@@ -634,7 +711,7 @@ fn receive_chunks(
                 loader.terrain.insert(id, TerrainState::Loaded(entity));
                 shown += 1;
             }
-            Job::Trees(id, level) => {
+            Job::Trees(id, level, _) => {
                 let Some(state) = loader.trees.get_mut(&id) else {
                     continue; // The chunk went out of range meanwhile.
                 };
@@ -689,6 +766,7 @@ fn receive_chunks(
                                     ))
                                 })
                                 .collect();
+                            trees_shown += bundles.len();
                             commands.spawn_batch(bundles);
                         }
                         parent
@@ -700,6 +778,7 @@ fn receive_chunks(
         }
     }
     work.shown += shown;
+    work.trees_shown += trees_shown;
 }
 
 /// Points the camera along the road and places every piece of the world
@@ -763,9 +842,26 @@ fn note_slow_frames(
 ) {
     let frame_s = time.delta_secs_f64();
     let now_s = time.elapsed_secs_f64();
-    let (shown, removed) = (work.shown, work.removed);
+    let done = (now_s, work.shown, work.removed, work.trees_shown);
     work.shown = 0;
     work.removed = 0;
+    work.trees_shown = 0;
+    if done.1 + done.2 + done.3 > 0 {
+        work.recent.push_back(done);
+    }
+    while work
+        .recent
+        .front()
+        .is_some_and(|(at_s, ..)| now_s - at_s > RECENT_WORK_S)
+    {
+        work.recent.pop_front();
+    }
+    let (shown, removed, trees) = work
+        .recent
+        .iter()
+        .fold((0, 0, 0), |sum, (_, shown, removed, trees)| {
+            (sum.0 + shown, sum.1 + removed, sum.2 + trees)
+        });
     if frame_s <= 0.0 {
         return;
     }
@@ -778,8 +874,8 @@ fn note_slow_frames(
         work.last_noted_s = now_s;
         let building = loader.as_ref().map_or(0, |loader| loader.pending());
         info!(
-            "slow frame: {:.0} ms (recent frames: {:.0} ms); chunks shown {shown}, removed {removed}, \
-             being built {building}",
+            "slow frame: {:.0} ms (recent frames: {:.0} ms); in the last {RECENT_WORK_S} s: chunks shown \
+             {shown}, removed {removed}, model trees shown {trees}; being built {building}",
             frame_s * 1000.0,
             work.average_s * 1000.0
         );
@@ -1065,6 +1161,7 @@ mod tests {
         app.insert_resource(TreeModelSet(Some(
             crate::tree_models::test_support::bundled_models(),
         )));
+        app.insert_resource(TreeModelRange { levels: 1 });
         app.insert_resource(DrawDistance { metres: 1000.0 });
         run_until_ready(&mut app);
 
@@ -1123,6 +1220,56 @@ mod tests {
             assert_ne!(parent, near_entity);
             assert!(app.world().get::<TreeChunk>(parent).is_some());
         }
+    }
+
+    #[test]
+    fn the_range_of_tree_models_can_be_changed() {
+        let world = forest_world();
+        let mut app = test_app(Arc::clone(&world), 1500.0);
+        app.insert_resource(TreeModelSet(Some(
+            crate::tree_models::test_support::bundled_models(),
+        )));
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+        assert_eq!(app.world().resource::<TreeModelRange>().metres(), 600.0);
+
+        let rider = world.pose_at(1500.0).position;
+        let is_mesh = |app: &App, east: f64| {
+            let id = world.terrain_chunk_at(rider.east_m + east, rider.north_m);
+            let entity = app.world().resource::<ChunkLoader>().trees[&id]
+                .shown
+                .unwrap()
+                .1
+                .unwrap();
+            app.world().get::<Mesh3d>(entity).is_some()
+        };
+        // By default the two nearest levels are models.
+        assert!(!is_mesh(&app, 0.0));
+        assert!(!is_mesh(&app, 500.0));
+        assert!(is_mesh(&app, 900.0));
+        let before = count::<ModelTree>(&mut app);
+
+        // F7: models all the way.
+        let press = |app: &mut App, key: KeyCode| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(key);
+            keys.clear();
+        };
+        press(&mut app, KeyCode::F7);
+        run_until_ready(&mut app);
+        assert!(!is_mesh(&app, 900.0));
+        assert!(count::<ModelTree>(&mut app) > before);
+
+        // F5: only the nearest.
+        press(&mut app, KeyCode::F5);
+        run_until_ready(&mut app);
+        assert!(!is_mesh(&app, 0.0));
+        assert!(is_mesh(&app, 500.0));
+        assert!(count::<ModelTree>(&mut app) < before);
     }
 
     #[test]

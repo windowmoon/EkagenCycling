@@ -18,7 +18,7 @@ use ekagen_worldgen::World;
 
 use crate::cli::{Mode, Options, PLAYBACK_SPEED_RANGE_KMH};
 use crate::prepare::{Preparation, PrepareEvent, Prepared};
-use crate::world_view::DrawDistance;
+use crate::world_view::{DrawDistance, TreeModelRange};
 
 /// Shows the ride screen, or an explanation of why there is no ride.
 pub struct RideScreenPlugin {
@@ -355,6 +355,7 @@ fn advance_ride(
 fn update_panel(
     state: Res<RideState>,
     draw_distance: Option<Res<DrawDistance>>,
+    tree_models: Option<Res<TreeModelRange>>,
     mut panel: Query<&mut Text, With<RidePanel>>,
 ) {
     let Ok(mut text) = panel.single_mut() else {
@@ -368,6 +369,7 @@ fn update_panel(
         RideState::Riding(active) => {
             let mut data = PanelData::from_ride(active);
             data.draw_distance_m = draw_distance.map(|distance| distance.metres);
+            data.tree_models_m = tree_models.map(|range| range.metres());
             data.render()
         }
     };
@@ -403,6 +405,8 @@ struct PanelData {
     mode: PanelMode,
     /// How far the terrain is drawn, if the 3D world is shown.
     draw_distance_m: Option<f64>,
+    /// How far trees are drawn as models, if the 3D world is shown.
+    tree_models_m: Option<f64>,
     notices: Vec<String>,
 }
 
@@ -426,6 +430,7 @@ impl PanelData {
                 Drive::Playback { paused, .. } => PanelMode::Playback { paused },
             },
             draw_distance_m: None,
+            tree_models_m: None,
             notices: active.notices.clone(),
         }
     }
@@ -459,6 +464,11 @@ impl PanelData {
         if let Some(metres) = self.draw_distance_m {
             lines.push(format!(
                 "Draw distance: {metres:.0} m (F1, F2, F3 to change)"
+            ));
+        }
+        if let Some(metres) = self.tree_models_m {
+            lines.push(format!(
+                "Tree models: up to {metres:.0} m (F5, F6, F7 to change)"
             ));
         }
         lines.extend(self.notices.iter().cloned());
@@ -542,6 +552,7 @@ mod tests {
             finished: false,
             mode: PanelMode::Simulated,
             draw_distance_m: None,
+            tree_models_m: None,
             notices: Vec::new(),
         };
         let text = panel.render();
@@ -570,12 +581,13 @@ mod tests {
             finished: true,
             mode: PanelMode::Simulated,
             draw_distance_m: Some(2000.0),
+            tree_models_m: Some(600.0),
             notices: vec!["No elevation.".to_owned()],
         };
         let text = panel.render();
         assert!(text.contains("Route: Flat  [FINISHED]"));
         assert!(text.contains("Gradient: +0.0 %"));
-        assert!(text.contains("\nDraw distance: 2000 m (F1, F2, F3 to change)\nNo elevation.\n"));
+        assert!(text.contains("\nDraw distance: 2000 m (F1, F2, F3 to change)\nTree models: up to 600 m (F5, F6, F7 to change)\nNo elevation.\n"));
     }
 
     #[test]
@@ -593,6 +605,7 @@ mod tests {
             finished: false,
             mode: PanelMode::Playback { paused: false },
             draw_distance_m: None,
+            tree_models_m: None,
             notices: Vec::new(),
         };
         let text = panel.render();
