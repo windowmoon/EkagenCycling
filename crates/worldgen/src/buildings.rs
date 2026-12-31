@@ -79,6 +79,10 @@ pub struct BuildingSettings {
     /// The greatest factor a part may be scaled by when several fill an
     /// outline.
     pub tile_max_scale: f64,
+    /// How many times the fewest parts that will do a layout of several
+    /// parts may use. Above 1, large buildings are not all filled the same
+    /// way.
+    pub tile_slack: f64,
     /// The height of one floor, in metres, for buildings whose floors are
     /// counted in the map data.
     pub level_height_m: f64,
@@ -103,6 +107,7 @@ impl Default for BuildingSettings {
             max_stretch: 1.6,
             max_tiles: 40,
             tile_max_scale: 1.5,
+            tile_slack: 1.5,
             level_height_m: 3.0,
             road_margin_m: 1.0,
             min_area_m2: 12.0,
@@ -511,27 +516,10 @@ impl World {
             return Err(Misfit::NoPartOfKind);
         }
 
-        // Grids to try, fewest parts first.
-        let mut grids = vec![(1usize, 1usize)];
-        let mut tiled = Vec::new();
-        for along in 1..=settings.max_tiles {
-            for across in 1..=settings.max_tiles / along {
-                if along * across > 1 {
-                    tiled.push((along * across, along, across));
-                }
-            }
-        }
-        tiled.sort_unstable();
-        grids.extend(tiled.into_iter().map(|(_, along, across)| (along, across)));
-
         let pick = hash(self.settings.seed, footprint.id, 0, SALT_PART);
-        // A layout whose parts do not all face outwards, kept in case no
-        // better one turns up with up to twice as many parts.
-        let mut fallback: Option<Layout> = None;
-        for (along, across) in grids {
-            if fallback.is_some_and(|found| along * across > 2 * found.along * found.across) {
-                break;
-            }
+        // The parts of the given kinds that can be stretched to a cell of
+        // a grid, as layouts.
+        let fit = |along: usize, across: usize, classes: &[BuildingClass]| -> Vec<Layout> {
             let max_scale = if along * across == 1 {
                 settings.max_scale
             } else {
@@ -540,58 +528,92 @@ impl World {
             let size_along = bounds.long_m / along as f64;
             let size_across = bounds.short_m / across as f64;
             let (long_m, short_m) = (size_along.max(size_across), size_along.min(size_across));
-            for &class in &classes {
-                let fitting: Vec<(usize, f64, f64, bool)> = settings
-                    .parts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, part)| part.class == class)
-                    .filter_map(|(index, part)| {
-                        let wide = part.width_m >= part.depth_m;
-                        let (scale_width, scale_depth) = if wide {
-                            (long_m / part.width_m, short_m / part.depth_m)
-                        } else {
-                            (short_m / part.width_m, long_m / part.depth_m)
-                        };
-                        // A little slack, so that an outline exactly at a
-                        // limit is not turned away by rounding.
-                        let in_range = |scale: f64| {
-                            scale >= settings.min_scale - 1e-6 && scale <= max_scale + 1e-6
-                        };
-                        let stretch = (scale_width / scale_depth).max(scale_depth / scale_width);
-                        (in_range(scale_width)
-                            && in_range(scale_depth)
-                            && stretch <= settings.max_stretch + 1e-6)
-                            .then_some((index, scale_width, scale_depth, wide))
-                    })
-                    .collect();
-                if fitting.is_empty() {
-                    continue;
-                }
-                let (part, scale_width, scale_depth, wide) =
-                    fitting[(pick % fitting.len() as u64) as usize];
-                // The part's width runs along the longer side of its cell.
-                let width_along = wide == (size_along >= size_across);
-                let layout = Layout {
-                    part,
-                    along,
-                    across,
-                    scale_width,
-                    scale_depth,
-                    width_along,
-                };
-                // With at most two parts from front to back, every part
-                // has its front on the outside of the building.
-                let deep = if width_along { across } else { along };
-                if deep <= 2 {
-                    return Ok(layout);
-                }
-                fallback.get_or_insert(layout);
-                break;
+            settings
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| classes.contains(&part.class))
+                .filter_map(|(part, described)| {
+                    let wide = described.width_m >= described.depth_m;
+                    let (scale_width, scale_depth) = if wide {
+                        (long_m / described.width_m, short_m / described.depth_m)
+                    } else {
+                        (short_m / described.width_m, long_m / described.depth_m)
+                    };
+                    // A little slack, so that an outline exactly at a limit
+                    // is not turned away by rounding.
+                    let in_range = |scale: f64| {
+                        scale >= settings.min_scale - 1e-6 && scale <= max_scale + 1e-6
+                    };
+                    let stretch = (scale_width / scale_depth).max(scale_depth / scale_width);
+                    (in_range(scale_width)
+                        && in_range(scale_depth)
+                        && stretch <= settings.max_stretch + 1e-6)
+                        .then_some(Layout {
+                            part,
+                            along,
+                            across,
+                            scale_width,
+                            scale_depth,
+                            // The part's width runs along the longer side
+                            // of its cell.
+                            width_along: wide == (size_along >= size_across),
+                        })
+                })
+                .collect()
+        };
+
+        // One part, of the building's kind if any fits.
+        for &class in &classes {
+            let fitting = fit(1, 1, &[class]);
+            if !fitting.is_empty() {
+                return Ok(fitting[(pick % fitting.len() as u64) as usize]);
             }
         }
-        if let Some(layout) = fallback {
-            return Ok(layout);
+
+        // Several parts: grids with the fewest parts first.
+        let mut grids = Vec::new();
+        for along in 1..=settings.max_tiles {
+            for across in 1..=settings.max_tiles / along {
+                if along * across > 1 {
+                    grids.push((along * across, along, across));
+                }
+            }
+        }
+        grids.sort_unstable();
+        // Every layout that uses no more than a set multiple of the fewest
+        // parts that will do is a candidate, whatever the kind of its part
+        // (among the kinds allowed): otherwise all large buildings of a
+        // town would be rows of the same few parts.
+        let mut candidates: Vec<Layout> = Vec::new();
+        let mut fewest = None;
+        for (count, along, across) in grids {
+            if fewest
+                .is_some_and(|fewest: usize| count as f64 > fewest as f64 * settings.tile_slack)
+            {
+                break;
+            }
+            let fitting = fit(along, across, &classes);
+            if !fitting.is_empty() {
+                fewest.get_or_insert(count);
+                candidates.extend(fitting);
+            }
+        }
+        // With at most two parts from front to back, every part has its
+        // front on the outside of the building. Such layouts come first.
+        let outward = |layout: &Layout| {
+            let deep = if layout.width_along {
+                layout.across
+            } else {
+                layout.along
+            };
+            deep <= 2
+        };
+        if candidates.iter().any(outward) {
+            candidates.retain(outward);
+        }
+        if !candidates.is_empty() {
+            return Ok(candidates[(pick % candidates.len() as u64) as usize]);
         }
         Err(Misfit::WrongSize)
     }
@@ -759,7 +781,7 @@ fn extrude(
         let first = corners.map(|corner| mesh.push_vertex(corner, normal, color(wall)))[0];
         mesh.push_quad(first, first + 1, first + 2, first + 3);
 
-        // Windows: a band per floor, just proud of the wall, clear of the
+        // Windows: a row per floor, just proud of the wall, clear of the
         // corners.
         let Some(level_m) = windows else {
             continue;
@@ -768,20 +790,34 @@ fn extrude(
         if length < 2.0 * MARGIN_M + 1.0 {
             continue;
         }
-        let along = MARGIN_M / length;
-        let proud = |point: [f64; 2]| [point[0] + out_east * 0.04, point[1] + out_north * 0.04];
-        let left = proud([a[0] + east * along, a[1] + north * along]);
-        let right = proud([b[0] - east * along, b[1] - north * along]);
+        // As many windows as fit, evenly spread.
+        const WINDOW_M: f64 = 1.4;
+        const GAP_M: f64 = 1.0;
+        let usable = length - 2.0 * MARGIN_M;
+        let count = ((usable + GAP_M) / (WINDOW_M + GAP_M)).floor().max(1.0);
+        let pitch = usable / count;
+        let width = WINDOW_M.min(pitch);
+        let (unit_east, unit_north) = (east / length, north / length);
         let mut sill_m = floor_m + 0.9;
         while sill_m + 1.3 <= top_m - 0.4 {
-            let corners = [
-                at(left, sill_m),
-                at(right, sill_m),
-                at(right, sill_m + 1.3),
-                at(left, sill_m + 1.3),
-            ];
-            let first = corners.map(|corner| mesh.push_vertex(corner, normal, color(GLASS)))[0];
-            mesh.push_quad(first, first + 1, first + 2, first + 3);
+            for window in 0..count as usize {
+                let start = MARGIN_M + pitch * window as f64 + (pitch - width) / 2.0;
+                let point = |along_m: f64| {
+                    [
+                        a[0] + unit_east * along_m + out_east * 0.04,
+                        a[1] + unit_north * along_m + out_north * 0.04,
+                    ]
+                };
+                let (left, right) = (point(start), point(start + width));
+                let corners = [
+                    at(left, sill_m),
+                    at(right, sill_m),
+                    at(right, sill_m + 1.3),
+                    at(left, sill_m + 1.3),
+                ];
+                let first = corners.map(|corner| mesh.push_vertex(corner, normal, color(GLASS)))[0];
+                mesh.push_quad(first, first + 1, first + 2, first + 3);
+            }
             sill_m += level_m.max(2.0);
         }
     }
@@ -1441,7 +1477,14 @@ mod tests {
                     &box_at([40.0, 100.0], 20.0, 45.0),
                 )]
             },
-            settings_with(vec![terrace]),
+            WorldSettings {
+                buildings: BuildingSettings {
+                    parts: vec![terrace],
+                    tile_slack: 1.0,
+                    ..BuildingSettings::default()
+                },
+                ..WorldSettings::default()
+            },
         );
         let chunk = chunk_of(&world, 50.0, 122.0);
         assert!(chunk.extruded.is_none());
@@ -1483,6 +1526,71 @@ mod tests {
         assert_eq!(
             world.layout(footprint, BuildingClass::House),
             world.layout(footprint, BuildingClass::House)
+        );
+    }
+
+    #[test]
+    fn large_buildings_of_unknown_kind_are_not_all_alike() {
+        let part = |class: BuildingClass, width_m: f64, depth_m: f64| BuildingPart {
+            class,
+            width_m,
+            depth_m,
+            ..HOUSE
+        };
+        let parts = vec![
+            part(BuildingClass::House, 10.0, 7.0),
+            part(BuildingClass::Apartments, 13.0, 9.0),
+            part(BuildingClass::Industrial, 14.0, 10.0),
+            part(BuildingClass::Shop, 11.0, 7.0),
+            part(BuildingClass::Office, 9.0, 9.0),
+        ];
+        // Forty halls, 50 m × 22 m, in two columns east of the road.
+        let world = world_with(
+            |projection| {
+                (0..40)
+                    .map(|index| {
+                        building(
+                            projection,
+                            index + 1,
+                            BuildingClass::Unknown,
+                            &box_at(
+                                [
+                                    40.0 + 40.0 * (index % 2) as f64,
+                                    -900.0 + 60.0 * (index / 2) as f64,
+                                ],
+                                22.0,
+                                50.0,
+                            ),
+                        )
+                    })
+                    .collect()
+            },
+            settings_with(parts),
+        );
+        let stats = world.building_stats();
+        assert_eq!((stats.tiled, stats.parts), (40, 0));
+        let used: std::collections::BTreeSet<usize> = world
+            .buildings
+            .footprints
+            .iter()
+            .map(|footprint| {
+                world
+                    .layout(footprint, world.class_of(footprint))
+                    .expect("fits")
+                    .part
+            })
+            .collect();
+        assert!(used.len() >= 3, "only the parts {used:?} are used");
+
+        // A building whose kind is known keeps to parts of that kind.
+        let mut known = world.buildings.footprints[0].clone();
+        known.class = BuildingClass::Industrial;
+        assert_eq!(
+            world
+                .layout(&known, BuildingClass::Industrial)
+                .unwrap()
+                .part,
+            2
         );
     }
 
