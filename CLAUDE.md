@@ -11,8 +11,9 @@ Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナ�
 - `crates/app`(パッケージ名 `ekagen_app`、実行ファイル `ekagencycling`): Bevy アプリ本体。
 - `crates/trainer`(`ekagen_trainer`): Bluetooth。いまは可用性の確認(`probe`)だけ。
 - 仕様書 3.3節のほかのクレートは、まだ作っていない。
+- M0 の実機確認は Windows だけ済み。macOS(起動と Bluetooth の権限ダイアログ)と Ubuntu は未確認で、状況は仕様書 12章の表にある。
 
-- `ekagencycling.md`: 仕様書(版0.25)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.26)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 
