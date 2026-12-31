@@ -1,0 +1,18 @@
+[package]
+name = "ekagen_worldgen"
+description = "Generates the 3D world along a route for Ekagen Cycling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ekagen_geo = { workspace = true }
+ekagen_route = { workspace = true }
+ekagen_terrain = { workspace = true }
+
+[lints]
+workspace = true

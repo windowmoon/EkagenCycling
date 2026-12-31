@@ -1,0 +1,23 @@
+[package]
+name = "ekagen_datafetch"
+description = "Downloads and verifies the data Ekagen Cycling needs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ekagen_datastore = { workspace = true }
+ekagen_terrain = { workspace = true }
+flate2 = { workspace = true }
+rustls = { workspace = true }
+ureq = { workspace = true }
+
+[dev-dependencies]
+ekagen_geo = { workspace = true }
+
+[lints]
+workspace = true

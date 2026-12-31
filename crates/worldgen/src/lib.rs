@@ -1,0 +1,38 @@
+//! Generates the 3D world along a route.
+//!
+//! This crate does not depend on Bevy. It turns a route and an elevation
+//! source into plain mesh data (positions, normals, colours, indices); the
+//! application converts that into whatever its renderer needs.
+//!
+//! So far the world is the road and the terrain around it. Buildings, trees
+//! and land use come with later milestones.
+//!
+//! # Coordinates
+//!
+//! The world is laid out on a plane touching the Earth near the middle of
+//! the route. Positions in it are [`WorldPoint`]s in double precision:
+//! metres east, metres north, and elevation.
+//!
+//! Meshes are generated in chunks. Each chunk has an origin (a
+//! `WorldPoint`) and vertices in single precision relative to that origin,
+//! in render axes: **x east, y up, z south**. Keeping vertices relative to
+//! a nearby origin is what avoids single-precision jitter on long routes
+//! (spec 5.2).
+//!
+//! # Heights
+//!
+//! The road follows the elevation in the route file, exactly as the
+//! trainer gradient does, so what the rider sees and what the rider feels
+//! always agree (spec 5.3). The terrain comes from the elevation source and
+//! is bent to meet the road: level with it next to the road, blending into
+//! the real terrain over a set distance.
+
+mod mesh;
+mod road;
+mod road_index;
+mod terrain;
+mod world;
+
+pub use mesh::MeshData;
+pub use terrain::ChunkId;
+pub use world::{Pose, World, WorldPoint, WorldSettings};

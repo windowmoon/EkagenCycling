@@ -35,14 +35,29 @@ bevy = { version = "=0.20.1", default-features = false, features = [
     "ui_bevy_render",
 ] }
 btleplug = "0.13.7"
+flate2 = "1.2.0"
 roxmltree = "0.21.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# TLS for downloads. The defaults are avoided on purpose:
+# - the bundled CA list (webpki-roots) is under CDLA-Permissive-2.0, which is
+#   not on the license allow list, so the operating system's trust store is
+#   used instead ("platform-verifier");
+# - the default crypto provider (aws-lc-rs) needs extra build tools on
+#   Windows, so "ring" is used instead.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 
+ekagen_datafetch = { path = "crates/datafetch" }
+ekagen_datastore = { path = "crates/datastore" }
 ekagen_geo = { path = "crates/geo" }
 ekagen_physics = { path = "crates/physics" }
 ekagen_ride = { path = "crates/ride" }
 ekagen_route = { path = "crates/route" }
+ekagen_terrain = { path = "crates/terrain" }
 ekagen_trainer = { path = "crates/trainer" }
+ekagen_worldgen = { path = "crates/worldgen" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

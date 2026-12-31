@@ -10,9 +10,10 @@ gradient, and the mix of town, farmland and forest follow the real route;
 individual buildings do not. *Ekagen* (いいかげん) means "rough and ready",
 which is the idea.
 
-> **Status: early development.** The application can load a route and move
-> along it with power set from the keyboard, shown as text. There is no 3D
-> world yet, and trainers are not supported yet.
+> **Status: early development.** The application can load a route, draw the
+> road and the terrain around it, and move along the road at a constant
+> speed or with power set from the keyboard. There are no buildings or trees
+> yet, and trainers are not supported yet.
 
 ## Planned features
 
@@ -37,15 +38,39 @@ rotating cube and a few lines of text with the build, the GPU in use, the
 frame rate, whether Bluetooth is usable, and the location of the log file.
 If something goes wrong, the log file is what to attach to a bug report.
 
-To try a ride, start it from a terminal with a GPX or TCX file:
+To look at a route, start the application from a terminal with a GPX or TCX
+file and a speed in km/h:
+
+```sh
+ekagencycling --playback 30 path/to/route.gpx
+```
+
+The application builds the road and the terrain around it and rides along at
+that speed. The arrow keys change the speed and Space pauses. F1, F2 and F3
+set how far the terrain is drawn (1, 2 or 3.5 km).
+
+To ride with power instead, set from the keyboard:
 
 ```sh
 ekagencycling --simulated-input path/to/route.gpx
 ```
 
-The bottom of the window then shows the distance, speed, gradient,
-elevation, climbing and time. Set the power with the arrow keys (Up/Down
-changes it by 10 W, Right/Left by 50 W, and `0` stops pedalling).
+Up/Down changes the power by 10 W, Right/Left by 50 W, and `0` stops
+pedalling. The bottom of the window shows the distance, speed, gradient,
+elevation, climbing and time.
+
+#### Downloads
+
+The terrain comes from elevation data that is downloaded the first time a
+route needs it: one file of up to about 15 MB per square degree, kept in the
+data folder described below. Nothing is downloaded once the data for a route
+is there, and nothing is ever downloaded during a ride. Press Esc to skip a
+download, or start with `--offline` to forbid downloading; the ground is
+then shaped from the road alone.
+
+The only thing sent to the server is the request for those files. Your
+route is not sent anywhere, though the files requested do reveal roughly
+which part of the world the route is in.
 
 ### Windows
 
@@ -82,7 +107,8 @@ A GPU with Vulkan support and its driver are required.
 | macOS   | `~/Library/Application Support/EkagenCycling` |
 | Linux   | `~/.local/share/EkagenCycling`                |
 
-Log files are in the `logs` folder there. `ekagencycling.log` is the current
+Downloaded elevation data is in the `elevation` folder there, and log files
+are in the `logs` folder. `ekagencycling.log` is the current
 run and `ekagencycling.previous.log` is the run before it.
 
 ## Building from source
@@ -112,6 +138,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo deny check
 ```
+
+## Data sources
+
+Elevation data comes from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles),
+which combines data from many agencies. See [`docs/CREDITS.md`](docs/CREDITS.md)
+for the attribution.
 
 ## License
 

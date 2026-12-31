@@ -6,23 +6,34 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナーと連携し、GPX/TCX のルートを OSM と標高データから手続き型生成した 3D 世界で走るデスクトップアプリ(Rust + Bevy)。GitHub で OSS として公開する(MIT と Apache 2.0 のデュアルライセンス)。
 
-**現時点は M1 まで実装済み(M2 の前)。** アプリは、診断画面(回転する立方体、ビルド情報、GPU、フレームレート、Bluetooth の確認結果、ログの場所)と、文字だけの走行画面を持つ。走行画面は `ekagencycling --simulated-input <ROUTE>` で起動したときだけ動き、キーボードで設定したパワーでルート上を進む。3D の世界、機器の制御、ルートの選択画面はまだない。
+**現時点は M1 と M3 を実装済み(M2 の Bluetooth は後回し)。** ルートファイルを与えると、道路と周囲の地形を 3D で描き、一人称視点でルート上を進む。
 
-クレート(`crates/<名前>`、パッケージ名は `ekagen_<名前>`):
+```
+ekagencycling                                  # 診断画面(立方体、GPU、Bluetooth の確認結果)
+ekagencycling --playback 30 <ROUTE>            # 時速 30 km の一定速度で走行再生(機器なし)
+ekagencycling --simulated-input <ROUTE>        # キーボードで設定したパワーで走る
+```
+
+ルートの選択画面、機器の接続画面、HUD、建物や樹木、地図データはまだない。
+
+クレート(`crates/<名前>`、パッケージ名は `ekagen_<名前>`)。Bevy に依存するのは `app` だけ:
 
 - `geo`: 緯度経度、距離、方位、局所平面への投影。
 - `route`: GPX と TCX の読み込み(`parse`)と正規化(`Route::from_raw`)。負荷に使う勾配はここで決まる。
 - `physics`: パワーと勾配から速度を求めるモデル(`BikeParams`)。
 - `ride`: 走行の進行(`Ride`)。位置を進める仕組みは `Propulsion` トレイトで差し替える(物理モデルか一定速度か)。
+- `terrain`: 標高タイル(`Tile`、`TileStore`)と、標高の供給元のトレイト(`ElevationSource`)。
+- `datastore`: データの置き場所の構成と目録(`manifest.json`)。
+- `datafetch`: 標高タイルの取得。通信は `Transport` トレイト越しで、試験は模擬の通信を使う。
+- `worldgen`: 道路と地形のメッシュの生成(`World`)。頂点データを素の配列で返し、Bevy の型は使わない。
 - `trainer`: 機器の値(`Readings`)、模擬入力(`simulated`)、Bluetooth の可用性の確認(`probe`)。
-- `app`: Bevy アプリ本体(実行ファイル `ekagencycling`)。Bevy に依存するのはこのクレートだけ。
+- `app`: Bevy アプリ本体(実行ファイル `ekagencycling`)。`prepare`(ルートの準備を別スレッドで行う)、`ride_screen`(走行の進行と文字の表示)、`world_view`(3D の描画)。
 
-- 仕様書 3.3節のほかのクレート(`terrain`、`osm_extract`、`worldgen`、`datastore`、`datafetch`、`datatool`、`ridelog`)は、まだ作っていない。
-- M1 の走行画面は Windows の実機と実際の GPX で確認済み。
-- M0 の実機確認は Windows だけ済み。macOS(起動と Bluetooth の権限ダイアログ)と Ubuntu は未確認で、状況は仕様書 12章の表にある。
+- 仕様書 3.3節のほかのクレート(`osm_extract`、`datatool`、`ridelog`)は、まだ作っていない。
+- 実機での確認状況は、仕様書 12章にある。M3 の描画は、まだ誰も画面で見ていない。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない。
 
-- `ekagencycling.md`: 仕様書(版0.28)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.29)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 
@@ -46,6 +57,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings   # 警告はエ�
 cargo test --workspace --locked
 cargo test -p <crate> <test_name>                                # 単一の試験
 cargo deny check                                                 # 依存クレートのライセンスと脆弱性
+cargo test -p ekagen_datafetch --test real_server -- --ignored   # 実際のサーバーから標高タイルを1枚取得する(手動のときだけ)
 ```
 
 配布物を手元で組み立てる場合(Linux 向け):
@@ -57,7 +69,9 @@ packaging/package.sh linux <label>      # dist/ に tar.gz と SHA-256 を出力
 ```
 
 - Rust の版は `rust-toolchain.toml`(1.101.0)で固定。`cargo-deny` と `cargo-about` は `cargo install` で入れる。
-- 開発機は Ubuntu で、作業用の端末には画面がつながっていないことがある。その場合 `cargo run` はウィンドウを開けずにパニックする(ログには記録される)。表示の確認は開発者に頼む。
+- 開発機は Ubuntu で、作業用の端末には画面がつながっていないことがある。その場合 `cargo run` はウィンドウを開けずにパニックする(ログには記録される)。表示の確認は開発者に頼む。`xvfb` が入っていれば、`xvfb-run -a cargo run -- --playback 30 --screenshot out.png <ROUTE>` で画面を画像に保存して自分で確かめられる(ソフトウェア描画なので遅い)。
+- 描画を伴わない範囲は、`app` の中でもウィンドウなしで試験できる(`world_view` の試験が `MinimalPlugins` で道路と地形の読み込みを動かしている)。
+- 通常の試験と CI は、外部のサーバーに一切通信しない。通信を伴う試験は `#[ignore]` を付け、手動でだけ動かす。
 - `sudo` はパスワードが要る。apt で入れるものが必要になったら、パッケージ名を開発者に伝えて入れてもらう。
 - macOS 版と Windows 版は GitHub Actions でビルドし、テスト機(実機)では CI の成果物を使う(13.1節)。CI は `.github/workflows/ci.yml`、配布物の組み立ては `package.yml` と `packaging/package.sh`、リリースは `release.yml`(タグ `v*` で起動し、下書きのリリースを作る)。
 - Ubuntu のシステムパッケージの一覧は、README、`ci.yml`、`package.yml`、仕様書 13.2節の4か所にある。変えるときは揃える。

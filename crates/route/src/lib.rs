@@ -8,7 +8,8 @@
 //!    resamples the line at a fixed spacing, smooths the elevation, and
 //!    works out the gradient.
 //!
-//! [`load`] does both for a file on disk.
+//! [`load`] does both for a file on disk. [`load_raw`] does only the first,
+//! for callers that want to fill in missing elevation before normalizing.
 //!
 //! The gradient computed here is the one the trainer resistance follows. It
 //! comes from the elevation in the route file and from nothing else
@@ -24,10 +25,12 @@ pub use error::RouteError;
 pub use normalize::{ElevationSource, NormalizeSettings, Route, RoutePoint};
 pub use parse::{RawPoint, RawRoute, RouteFormat, parse};
 
-/// Reads and normalizes the route file at `path`.
+/// Reads the route file at `path` without normalizing it.
 ///
-/// The format is detected from the contents, not from the file name.
-pub fn load(path: &Path, settings: &NormalizeSettings) -> Result<Route, RouteError> {
+/// The format is detected from the contents, not from the file name. If
+/// the file does not name the route, the file name (without its extension)
+/// is used.
+pub fn load_raw(path: &Path) -> Result<RawRoute, RouteError> {
     let bytes = std::fs::read(path).map_err(|source| RouteError::Io {
         path: path.to_owned(),
         source,
@@ -35,10 +38,14 @@ pub fn load(path: &Path, settings: &NormalizeSettings) -> Result<Route, RouteErr
     let text = String::from_utf8_lossy(&bytes);
     let mut raw = parse(&text)?;
     if raw.name.is_none() {
-        // Fall back to the file name, without its extension.
         raw.name = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned());
     }
-    Route::from_raw(&raw, settings)
+    Ok(raw)
+}
+
+/// Reads and normalizes the route file at `path`.
+pub fn load(path: &Path, settings: &NormalizeSettings) -> Result<Route, RouteError> {
+    Route::from_raw(&load_raw(path)?, settings)
 }

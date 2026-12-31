@@ -21,6 +21,10 @@ pub struct NormalizeSettings {
     /// route, in metres. Removes elevation noise before the gradient is
     /// taken.
     pub elevation_smoothing_m: f64,
+    /// The same, for routes whose elevation was filled in from terrain data
+    /// because the file had none. Terrain data follows the hillside rather
+    /// than the road, so it needs much stronger smoothing (spec 5.3).
+    pub terrain_elevation_smoothing_m: f64,
 }
 
 impl Default for NormalizeSettings {
@@ -29,6 +33,7 @@ impl Default for NormalizeSettings {
             min_point_spacing_m: 1.0,
             sample_spacing_m: 5.0,
             elevation_smoothing_m: 40.0,
+            terrain_elevation_smoothing_m: 150.0,
         }
     }
 }
@@ -38,6 +43,9 @@ impl Default for NormalizeSettings {
 pub enum ElevationSource {
     /// From the route file.
     File,
+    /// The route file has no elevation; it was taken from terrain data and
+    /// smoothed strongly. The gradient is only a rough guide.
+    Terrain,
     /// The route file has no elevation. The route is treated as flat, and
     /// the user should be told (spec 4.3).
     Missing,
@@ -94,6 +102,9 @@ impl Route {
         }
 
         let (raw_elevations_m, elevation_source) = match fill_elevations(&points) {
+            Some(elevations) if raw.elevation_from_terrain => {
+                (elevations, ElevationSource::Terrain)
+            }
             Some(elevations) => (elevations, ElevationSource::File),
             None => (vec![0.0; points.len()], ElevationSource::Missing),
         };
@@ -123,7 +134,11 @@ impl Route {
             ));
         }
 
-        let half_window = (settings.elevation_smoothing_m / 2.0 / spacing_m).round() as usize;
+        let smoothing_m = match elevation_source {
+            ElevationSource::Terrain => settings.terrain_elevation_smoothing_m,
+            ElevationSource::File | ElevationSource::Missing => settings.elevation_smoothing_m,
+        };
+        let half_window = (smoothing_m / 2.0 / spacing_m).round() as usize;
         let elevations_m = moving_average(&sampled_elevations_m, half_window);
         let gradients = gradients(&elevations_m, spacing_m);
 
@@ -313,6 +328,7 @@ mod tests {
             format: RouteFormat::Gpx,
             name: Some("test".to_owned()),
             points,
+            elevation_from_terrain: false,
         }
     }
 
@@ -445,6 +461,35 @@ mod tests {
         assert_eq!(route.elevation_source(), ElevationSource::Missing);
         assert_eq!(route.at(250.0).gradient, 0.0);
         assert_eq!(route.total_ascent_m(), 0.0);
+    }
+
+    #[test]
+    fn elevation_from_terrain_is_smoothed_more_strongly() {
+        // The same noisy profile, once as file elevation and once marked as
+        // coming from terrain data.
+        let noisy = |d: f64| {
+            let sign = if (d / 25.0).round() as i64 % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            };
+            Some(50.0 + 3.0 * sign)
+        };
+        let from_file = straight_route(38.0, 140.0, 201, 25.0, noisy);
+        let mut from_terrain = from_file.clone();
+        from_terrain.elevation_from_terrain = true;
+
+        let file_route = normalize(&from_file);
+        let terrain_route = normalize(&from_terrain);
+
+        assert_eq!(file_route.elevation_source(), ElevationSource::File);
+        assert_eq!(terrain_route.elevation_source(), ElevationSource::Terrain);
+        assert!(
+            terrain_route.total_ascent_m() < file_route.total_ascent_m() / 2.0,
+            "{} vs {}",
+            terrain_route.total_ascent_m(),
+            file_route.total_ascent_m()
+        );
     }
 
     #[test]

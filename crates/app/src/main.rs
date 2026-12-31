@@ -1,12 +1,13 @@
 //! Ekagen Cycling: ride GPX/TCX routes through a procedurally generated 3D
 //! world, with the trainer resistance following the gradient.
 //!
-//! At this stage (milestone M1) the application has two parts:
+//! At this stage (milestone M3) the application has two faces:
 //!
-//! - a diagnostic screen that renders a small 3D scene, checks that
-//!   Bluetooth can be used, and writes what it learns to a log file;
-//! - a text-only ride screen that advances along a route file given on the
-//!   command line, driven by power set from the keyboard.
+//! - Started without a route, it shows a diagnostic screen: a small 3D
+//!   scene, whether Bluetooth can be used, and where the log file is.
+//! - Started with a route file, it builds the road and the terrain around
+//!   it and moves along the road, either at a constant speed or driven by
+//!   power set from the keyboard.
 
 // Do not open a console window next to the application on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -16,7 +17,10 @@ mod cli;
 mod diagnostics;
 mod logging;
 mod paths;
+mod prepare;
 mod ride_screen;
+mod screenshot;
+mod world_view;
 
 use bevy::prelude::*;
 use bevy::window::WindowResolution;
@@ -40,24 +44,37 @@ fn main() {
 
     logging::init();
 
-    App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(logging::plugin())
-                .set(AssetPlugin {
-                    file_path: paths::asset_dir(),
-                    ..default()
-                })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: build_info::APP_NAME.to_owned(),
-                        resolution: WindowResolution::new(1280, 720),
-                        ..default()
-                    }),
+    // With a route to ride, the 3D world takes the place of the diagnostic
+    // scene.
+    let riding = options.route.is_some();
+    let screenshot = screenshot::ScreenshotPlugin::from_options(&options);
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(logging::plugin())
+            .set(AssetPlugin {
+                file_path: paths::asset_dir(),
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: build_info::APP_NAME.to_owned(),
+                    resolution: WindowResolution::new(1280, 720),
                     ..default()
                 }),
-        )
-        .add_plugins(diagnostics::DiagnosticsPlugin)
-        .add_plugins(ride_screen::RideScreenPlugin { options })
-        .run();
+                ..default()
+            }),
+    )
+    .add_plugins(diagnostics::DiagnosticsPlugin {
+        show_scene: !riding,
+    })
+    .add_plugins(ride_screen::RideScreenPlugin { options });
+    if riding {
+        app.add_plugins(world_view::WorldViewPlugin);
+    }
+    if let Some(screenshot) = screenshot {
+        app.add_plugins(screenshot);
+    }
+    app.run();
 }

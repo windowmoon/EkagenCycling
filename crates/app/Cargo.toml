@@ -15,10 +15,17 @@ path = "src/main.rs"
 
 [dependencies]
 bevy = { workspace = true }
+ekagen_datafetch = { workspace = true }
+ekagen_datastore = { workspace = true }
 ekagen_physics = { workspace = true }
 ekagen_ride = { workspace = true }
 ekagen_route = { workspace = true }
+ekagen_terrain = { workspace = true }
 ekagen_trainer = { workspace = true }
+ekagen_worldgen = { workspace = true }
+
+[dev-dependencies]
+ekagen_geo = { workspace = true }
 
 [lints]
 workspace = true

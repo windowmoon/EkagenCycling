@@ -18,7 +18,11 @@ use ekagen_trainer::probe::{self, ProbeEvent};
 
 use crate::{build_info, logging};
 
-pub struct DiagnosticsPlugin;
+/// Adds the diagnostic overlay and, if `show_scene` is set, a small 3D
+/// scene with its own camera.
+pub struct DiagnosticsPlugin {
+    pub show_scene: bool,
+}
 
 impl Plugin for DiagnosticsPlugin {
     fn build(&self, app: &mut App) {
@@ -26,12 +30,13 @@ impl Plugin for DiagnosticsPlugin {
             .init_resource::<BluetoothStatus>()
             .add_systems(
                 Startup,
-                (log_startup_facts, start_bluetooth_probe, spawn_scene),
+                (log_startup_facts, start_bluetooth_probe, spawn_overlay),
             )
-            .add_systems(
-                Update,
-                (rotate_cube, poll_bluetooth_probe, update_overlay).chain(),
-            );
+            .add_systems(Update, (poll_bluetooth_probe, update_overlay).chain());
+        if self.show_scene {
+            app.add_systems(Startup, spawn_scene)
+                .add_systems(Update, rotate_cube);
+        }
     }
 }
 
@@ -104,6 +109,9 @@ fn spawn_scene(
         Camera3d::default(),
         Transform::from_xyz(-2.5, 4.5, 9.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+}
+
+fn spawn_overlay(mut commands: Commands) {
     commands.spawn((
         Overlay,
         Text::new(build_info::summary()),

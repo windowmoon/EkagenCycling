@@ -1,23 +1,23 @@
-//! The M1 ride screen: a ride along a route, driven by simulated input and
-//! shown as text.
+//! The ride screen: a ride along a route, shown as text over the 3D world.
 //!
-//! There is no 3D world yet. This screen exists to exercise route loading,
-//! the physics model and ride progress end to end: the position advances
-//! along the route and the gradient is shown as a number.
+//! A ride is either driven by simulated input (power set from the
+//! keyboard) or played back at a constant speed without any device
+//! (spec 8.7). The real HUD (spec 8.2) and real devices come later.
 //!
 //! The text is in English only for now. It is a development aid, to be
-//! replaced by the real HUD (spec 8.2), which will be translated.
+//! replaced by the real HUD, which will be translated.
 
-use std::path::Path;
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use ekagen_physics::BikeParams;
-use ekagen_ride::{PowerPropulsion, Ride};
-use ekagen_route::{ElevationSource, NormalizeSettings, RouteError};
+use ekagen_ride::{ConstantSpeed, PowerPropulsion, Propulsion, Ride};
 use ekagen_trainer::Readings;
 use ekagen_trainer::simulated::SimulatedInput;
+use ekagen_worldgen::World;
 
-use crate::cli::Options;
+use crate::cli::{Mode, Options, PLAYBACK_SPEED_RANGE_KMH};
+use crate::prepare::{Preparation, PrepareEvent, Prepared};
 
 /// Shows the ride screen, or an explanation of why there is no ride.
 pub struct RideScreenPlugin {
@@ -27,19 +27,42 @@ pub struct RideScreenPlugin {
 impl Plugin for RideScreenPlugin {
     fn build(&self, app: &mut App) {
         let state = start(&self.options);
-        match &state {
-            RideState::Riding(active) => info!(
-                "route loaded: {} ({:.1} km, {:.0} m of climbing)",
-                active.route_name,
-                active.ride.route().length_m() / 1000.0,
-                active.ride.route().total_ascent_m()
-            ),
-            RideState::Idle(message) => info!("no ride: {message}"),
+        if let RideState::Idle(message) = &state {
+            info!("no ride: {message}");
         }
         app.insert_resource(state)
+            .insert_resource(StartOptions {
+                mode: self.options.mode,
+                start_km: self.options.start_km,
+            })
             .add_systems(Startup, spawn_panel)
-            .add_systems(Update, (handle_keys, advance_ride, update_panel).chain());
+            .add_systems(
+                Update,
+                (poll_preparation, handle_keys, advance_ride, update_panel)
+                    .chain()
+                    .in_set(RideSystems),
+            );
     }
+}
+
+/// The systems that move the ride forward. The world view runs after them.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RideSystems;
+
+/// The world being ridden through and where the rider is in it. Present
+/// only while a ride is in progress.
+#[derive(Resource)]
+pub struct RideView {
+    pub world: Arc<World>,
+    /// Distance ridden from the start of the route, in metres.
+    pub distance_m: f64,
+}
+
+/// The parts of the command line needed once the route is ready.
+#[derive(Resource)]
+struct StartOptions {
+    mode: Option<Mode>,
+    start_km: Option<f64>,
 }
 
 /// What the ride screen is doing.
@@ -47,61 +70,149 @@ impl Plugin for RideScreenPlugin {
 enum RideState {
     /// No ride is in progress. The string says why, for the user.
     Idle(String),
+    /// The route is being prepared. The string is the latest status.
+    Preparing(Preparation, String),
     Riding(Box<ActiveRide>),
+}
+
+/// What drives the ride.
+enum Drive {
+    Simulated(SimulatedInput),
+    Playback { speed_kmh: f64, paused: bool },
 }
 
 struct ActiveRide {
     ride: Ride,
-    input: SimulatedInput,
+    drive: Drive,
     route_name: String,
-    /// A note shown under the ride data, such as a missing-elevation
+    /// Notes shown under the ride data, such as a missing-elevation
     /// warning.
-    notice: Option<String>,
+    notices: Vec<String>,
 }
 
-/// The text panel of the ride screen.
-#[derive(Component)]
-struct RidePanel;
-
-/// Works out what to show from the command-line options.
-fn start(options: &Options) -> RideState {
-    let Some(path) = &options.route else {
-        return RideState::Idle(
-            "No route. Start with a GPX or TCX file: ekagencycling --simulated-input <ROUTE>"
-                .to_owned(),
-        );
-    };
-    if !options.simulated_input {
-        return RideState::Idle(
-            "Trainers are not supported yet. Start with --simulated-input to ride with the keyboard."
-                .to_owned(),
-        );
-    }
-    match load_ride(path) {
-        Ok(active) => RideState::Riding(Box::new(active)),
-        Err(error) => {
-            error!("could not load the route: {error}");
-            RideState::Idle(format!("Could not load the route: {error}"))
+impl ActiveRide {
+    /// The sensor values to show and to drive the ride with. Playback has
+    /// none (spec 8.7).
+    fn readings(&self) -> Readings {
+        match &self.drive {
+            Drive::Simulated(input) => input.readings(),
+            Drive::Playback { .. } => Readings::default(),
         }
     }
 }
 
-fn load_ride(path: &Path) -> Result<ActiveRide, RouteError> {
-    let route = ekagen_route::load(path, &NormalizeSettings::default())?;
-    let route_name = route.name().unwrap_or("Unnamed route").to_owned();
-    let notice = (route.elevation_source() == ElevationSource::Missing).then(|| {
-        warn!("the route file has no elevation; treating the route as flat");
-        "The route file has no elevation. The route is treated as flat.".to_owned()
-    });
-    let propulsion = PowerPropulsion {
-        params: BikeParams::default(),
+/// Works out what to do from the command-line options.
+fn start(options: &Options) -> RideState {
+    let Some(path) = &options.route else {
+        return RideState::Idle(
+            "No route. Start with a GPX or TCX file: ekagencycling --playback 30 <ROUTE>"
+                .to_owned(),
+        );
     };
-    Ok(ActiveRide {
-        ride: Ride::new(route, Box::new(propulsion)),
-        input: SimulatedInput::new(),
-        route_name,
-        notice,
+    if options.mode.is_none() {
+        return RideState::Idle(
+            "Trainers are not supported yet. Start with --playback <KM/H> to watch the route, \
+             or --simulated-input to ride with the keyboard."
+                .to_owned(),
+        );
+    }
+    RideState::Preparing(
+        Preparation::start(path.clone(), options.offline),
+        "Starting...".to_owned(),
+    )
+}
+
+fn constant_speed(speed_kmh: f64) -> Box<dyn Propulsion> {
+    Box::new(ConstantSpeed {
+        speed_mps: speed_kmh / 3.6,
     })
+}
+
+/// Turns a prepared route into a ride.
+fn begin_ride(prepared: Prepared, options: &StartOptions) -> (ActiveRide, Arc<World>) {
+    let Prepared {
+        route,
+        world,
+        notices,
+    } = prepared;
+    let route_name = route.name().unwrap_or("Unnamed route").to_owned();
+    info!(
+        "route ready: {route_name} ({:.1} km, {:.0} m of climbing)",
+        route.length_m() / 1000.0,
+        route.total_ascent_m()
+    );
+    for notice in &notices {
+        warn!("{notice}");
+    }
+    let (drive, propulsion): (Drive, Box<dyn Propulsion>) = match options.mode {
+        Some(Mode::Playback { speed_kmh }) => (
+            Drive::Playback {
+                speed_kmh,
+                paused: false,
+            },
+            constant_speed(speed_kmh),
+        ),
+        Some(Mode::SimulatedInput) | None => (
+            Drive::Simulated(SimulatedInput::new()),
+            Box::new(PowerPropulsion {
+                params: BikeParams::default(),
+            }),
+        ),
+    };
+    let mut ride = Ride::new(route, propulsion);
+    if let Some(start_km) = options.start_km {
+        ride.jump_to(start_km * 1000.0);
+    }
+    (
+        ActiveRide {
+            ride,
+            drive,
+            route_name,
+            notices,
+        },
+        world,
+    )
+}
+
+/// Follows the preparation thread and starts the ride when it is done.
+fn poll_preparation(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    options: Res<StartOptions>,
+    mut state: ResMut<RideState>,
+) {
+    let RideState::Preparing(preparation, status) = state.as_mut() else {
+        return;
+    };
+    if keys.just_pressed(KeyCode::Escape) {
+        preparation.skip_download();
+    }
+    let mut finished = None;
+    while let Some(event) = preparation.poll() {
+        match event {
+            PrepareEvent::Status(text) => {
+                info!("{text}");
+                *status = text;
+            }
+            PrepareEvent::Done(prepared) => finished = Some(Ok(*prepared)),
+            PrepareEvent::Failed(message) => finished = Some(Err(message)),
+        }
+    }
+    match finished {
+        Some(Ok(prepared)) => {
+            let (active, world) = begin_ride(prepared, &options);
+            commands.insert_resource(RideView {
+                world,
+                distance_m: active.ride.distance_m(),
+            });
+            *state = RideState::Riding(Box::new(active));
+        }
+        Some(Err(message)) => {
+            error!("could not prepare the route: {message}");
+            *state = RideState::Idle(format!("Could not prepare the route: {message}"));
+        }
+        None => {}
+    }
 }
 
 fn spawn_panel(mut commands: Commands) {
@@ -121,31 +232,56 @@ fn handle_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<RideState>) {
     let RideState::Riding(active) = state.as_mut() else {
         return;
     };
-    let input = &mut active.input;
-    for (key, power_delta) in [
-        (KeyCode::ArrowUp, 10.0),
-        (KeyCode::ArrowDown, -10.0),
-        (KeyCode::ArrowRight, 50.0),
-        (KeyCode::ArrowLeft, -50.0),
-    ] {
-        if keys.just_pressed(key) {
-            input.adjust_power(power_delta);
+    match &mut active.drive {
+        Drive::Simulated(input) => {
+            for (key, power_delta) in [
+                (KeyCode::ArrowUp, 10.0),
+                (KeyCode::ArrowDown, -10.0),
+                (KeyCode::ArrowRight, 50.0),
+                (KeyCode::ArrowLeft, -50.0),
+            ] {
+                if keys.just_pressed(key) {
+                    input.adjust_power(power_delta);
+                }
+            }
+            if keys.just_pressed(KeyCode::Digit0) {
+                input.set_power(0.0);
+            }
+            if keys.just_pressed(KeyCode::PageUp) {
+                input.adjust_cadence(5.0);
+            }
+            if keys.just_pressed(KeyCode::PageDown) {
+                input.adjust_cadence(-5.0);
+            }
+            if keys.just_pressed(KeyCode::Home) {
+                input.adjust_heart_rate(5.0);
+            }
+            if keys.just_pressed(KeyCode::End) {
+                input.adjust_heart_rate(-5.0);
+            }
         }
-    }
-    if keys.just_pressed(KeyCode::Digit0) {
-        input.set_power(0.0);
-    }
-    if keys.just_pressed(KeyCode::PageUp) {
-        input.adjust_cadence(5.0);
-    }
-    if keys.just_pressed(KeyCode::PageDown) {
-        input.adjust_cadence(-5.0);
-    }
-    if keys.just_pressed(KeyCode::Home) {
-        input.adjust_heart_rate(5.0);
-    }
-    if keys.just_pressed(KeyCode::End) {
-        input.adjust_heart_rate(-5.0);
+        Drive::Playback { speed_kmh, paused } => {
+            let mut new_speed = *speed_kmh;
+            for (key, delta) in [
+                (KeyCode::ArrowUp, 1.0),
+                (KeyCode::ArrowDown, -1.0),
+                (KeyCode::ArrowRight, 10.0),
+                (KeyCode::ArrowLeft, -10.0),
+            ] {
+                if keys.just_pressed(key) {
+                    new_speed += delta;
+                }
+            }
+            let (min, max) = PLAYBACK_SPEED_RANGE_KMH;
+            new_speed = new_speed.clamp(min, max);
+            if new_speed != *speed_kmh {
+                *speed_kmh = new_speed;
+                active.ride.set_propulsion(constant_speed(new_speed));
+            }
+            if keys.just_pressed(KeyCode::Space) {
+                *paused = !*paused;
+            }
+        }
     }
 }
 
@@ -153,19 +289,29 @@ fn handle_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<RideState>) {
 ///
 /// Real time, not Bevy's virtual time: virtual time is capped per frame, so
 /// a slow frame would make the ride lose time (spec 5.9).
-fn advance_ride(time: Res<Time<Real>>, mut state: ResMut<RideState>) {
+fn advance_ride(
+    time: Res<Time<Real>>,
+    mut state: ResMut<RideState>,
+    view: Option<ResMut<RideView>>,
+) {
     let RideState::Riding(active) = state.as_mut() else {
         return;
     };
-    let power_w = active.input.readings().power_w;
-    let was_finished = active.ride.is_finished();
-    active.ride.advance(time.delta_secs_f64(), power_w);
-    if active.ride.is_finished() && !was_finished {
-        info!(
-            "ride finished: {:.2} km in {}",
-            active.ride.distance_m() / 1000.0,
-            format_duration(active.ride.elapsed_s())
-        );
+    let paused = matches!(active.drive, Drive::Playback { paused: true, .. });
+    if !paused {
+        let power_w = active.readings().power_w;
+        let was_finished = active.ride.is_finished();
+        active.ride.advance(time.delta_secs_f64(), power_w);
+        if active.ride.is_finished() && !was_finished {
+            info!(
+                "ride finished: {:.2} km in {}",
+                active.ride.distance_m() / 1000.0,
+                format_duration(active.ride.elapsed_s())
+            );
+        }
+    }
+    if let Some(mut view) = view {
+        view.distance_m = active.ride.distance_m();
     }
 }
 
@@ -175,6 +321,7 @@ fn update_panel(state: Res<RideState>, mut panel: Query<&mut Text, With<RidePane
     };
     let rendered = match state.as_ref() {
         RideState::Idle(message) => message.clone(),
+        RideState::Preparing(_, status) => status.clone(),
         RideState::Riding(active) => PanelData::from_ride(active).render(),
     };
     // Only touch the text when it changed, to avoid laying it out every frame.
@@ -182,6 +329,17 @@ fn update_panel(state: Res<RideState>, mut panel: Query<&mut Text, With<RidePane
         text.0 = rendered;
     }
 }
+
+/// How the panel describes what drives the ride.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PanelMode {
+    Simulated,
+    Playback { paused: bool },
+}
+
+/// The text panel of the ride screen.
+#[derive(Component)]
+struct RidePanel;
 
 /// The contents of the ride panel, separated from Bevy so it can be tested.
 struct PanelData {
@@ -195,7 +353,8 @@ struct PanelData {
     elapsed_s: f64,
     readings: Readings,
     finished: bool,
-    notice: Option<String>,
+    mode: PanelMode,
+    notices: Vec<String>,
 }
 
 impl PanelData {
@@ -211,19 +370,25 @@ impl PanelData {
             elevation_m: position.elevation_m,
             ascent_m: ride.ascent_m(),
             elapsed_s: ride.elapsed_s(),
-            readings: active.input.readings(),
+            readings: active.readings(),
             finished: ride.is_finished(),
-            notice: active.notice.clone(),
+            mode: match active.drive {
+                Drive::Simulated(_) => PanelMode::Simulated,
+                Drive::Playback { paused, .. } => PanelMode::Playback { paused },
+            },
+            notices: active.notices.clone(),
         }
     }
 
     fn render(&self) -> String {
+        let marker = match (self.finished, self.mode) {
+            (true, _) => "  [FINISHED]",
+            (false, PanelMode::Playback { paused: true }) => "  [PLAYBACK, PAUSED]",
+            (false, PanelMode::Playback { paused: false }) => "  [PLAYBACK]",
+            (false, PanelMode::Simulated) => "",
+        };
         let mut lines = vec![
-            format!(
-                "Route: {}{}",
-                self.route_name,
-                if self.finished { "  [FINISHED]" } else { "" }
-            ),
+            format!("Route: {}{marker}", self.route_name),
             format!(
                 "Distance: {:.2} / {:.2} km",
                 self.distance_m / 1000.0,
@@ -241,13 +406,18 @@ impl PanelData {
                 format_reading(self.readings.heart_rate_bpm)
             ),
         ];
-        if let Some(notice) = &self.notice {
-            lines.push(notice.clone());
-        }
+        lines.extend(self.notices.iter().cloned());
         lines.push(
-            "Keys: Up/Down power ±10 W, Right/Left ±50 W, 0 stop pedalling, \
-             PageUp/PageDown cadence, Home/End heart rate"
-                .to_owned(),
+            match self.mode {
+                PanelMode::Simulated => {
+                    "Keys: Up/Down power ±10 W, Right/Left ±50 W, 0 stop pedalling, \
+                     PageUp/PageDown cadence, Home/End heart rate"
+                }
+                PanelMode::Playback { .. } => {
+                    "Keys: Up/Down speed ±1 km/h, Right/Left ±10 km/h, Space pause"
+                }
+            }
+            .to_owned(),
         );
         lines.join("\n")
     }
@@ -315,7 +485,8 @@ mod tests {
                 speed_mps: None,
             },
             finished: false,
-            notice: None,
+            mode: PanelMode::Simulated,
+            notices: Vec::new(),
         };
         let text = panel.render();
         assert!(text.contains("Route: Hill loop\n"));
@@ -341,7 +512,8 @@ mod tests {
             elapsed_s: 100.0,
             readings: Readings::default(),
             finished: true,
-            notice: Some("No elevation.".to_owned()),
+            mode: PanelMode::Simulated,
+            notices: vec!["No elevation.".to_owned()],
         };
         let text = panel.render();
         assert!(text.contains("Route: Flat  [FINISHED]"));
@@ -350,25 +522,40 @@ mod tests {
     }
 
     #[test]
-    fn nothing_to_ride_without_a_route_or_without_input() {
-        let no_route = start(&Options::default());
-        assert!(matches!(no_route, RideState::Idle(message) if message.contains("No route")));
+    fn the_panel_marks_playback_and_shows_no_sensor_values() {
+        let mut panel = PanelData {
+            route_name: "Loop".to_owned(),
+            distance_m: 500.0,
+            length_m: 1000.0,
+            speed_mps: 30.0 / 3.6,
+            gradient: 0.02,
+            elevation_m: 10.0,
+            ascent_m: 5.0,
+            elapsed_s: 60.0,
+            readings: Readings::default(),
+            finished: false,
+            mode: PanelMode::Playback { paused: false },
+            notices: Vec::new(),
+        };
+        let text = panel.render();
+        assert!(text.contains("Route: Loop  [PLAYBACK]\n"));
+        assert!(text.contains("Speed: 30.0 km/h"));
+        assert!(text.contains("Power: -- W   Cadence: -- rpm   Heart rate: -- bpm"));
+        assert!(text.contains("Space pause"));
 
-        let no_input = start(&Options {
-            route: Some("ride.gpx".into()),
-            simulated_input: false,
-        });
-        assert!(
-            matches!(no_input, RideState::Idle(message) if message.contains("--simulated-input"))
-        );
+        panel.mode = PanelMode::Playback { paused: true };
+        assert!(panel.render().contains("[PLAYBACK, PAUSED]"));
     }
 
     #[test]
-    fn a_missing_route_file_is_reported() {
-        let state = start(&Options {
-            route: Some("does-not-exist.gpx".into()),
-            simulated_input: true,
+    fn nothing_to_ride_without_a_route_or_without_a_mode() {
+        let no_route = start(&Options::default());
+        assert!(matches!(no_route, RideState::Idle(message) if message.contains("No route")));
+
+        let no_mode = start(&Options {
+            route: Some("ride.gpx".into()),
+            ..Options::default()
         });
-        assert!(matches!(state, RideState::Idle(message) if message.contains("Could not load")));
+        assert!(matches!(no_mode, RideState::Idle(message) if message.contains("--playback")));
     }
 }

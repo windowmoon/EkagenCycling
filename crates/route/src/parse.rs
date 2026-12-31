@@ -28,6 +28,35 @@ pub struct RawRoute {
     pub name: Option<String>,
     /// The points in riding order.
     pub points: Vec<RawPoint>,
+    /// Whether the elevations were filled in from terrain data because the
+    /// file had none. Set by [`RawRoute::fill_elevation_from`].
+    pub elevation_from_terrain: bool,
+}
+
+impl RawRoute {
+    /// Whether any point has an elevation.
+    pub fn has_elevation(&self) -> bool {
+        self.points.iter().any(|point| point.elevation_m.is_some())
+    }
+
+    /// For a route file without any elevation: takes the elevation of each
+    /// point from `terrain` instead. Does nothing if the file has
+    /// elevations, or if `terrain` has no data for any point. Returns
+    /// whether elevations were filled in.
+    ///
+    /// Terrain data is a poor source for the height of a road (spec 4.3),
+    /// so routes filled in this way are smoothed much more strongly when
+    /// they are normalized.
+    pub fn fill_elevation_from(&mut self, terrain: impl Fn(LatLon) -> Option<f64>) -> bool {
+        if self.has_elevation() {
+            return false;
+        }
+        for point in &mut self.points {
+            point.elevation_m = terrain(point.position);
+        }
+        self.elevation_from_terrain = self.has_elevation();
+        self.elevation_from_terrain
+    }
 }
 
 /// Parses the text of a GPX or TCX file.
@@ -92,6 +121,7 @@ fn parse_gpx(root: Node<'_, '_>) -> RawRoute {
         format: RouteFormat::Gpx,
         name: name.or(metadata_name),
         points,
+        elevation_from_terrain: false,
     }
 }
 
@@ -139,6 +169,7 @@ fn parse_tcx(root: Node<'_, '_>) -> RawRoute {
         format: RouteFormat::Tcx,
         name,
         points,
+        elevation_from_terrain: false,
     }
 }
 
@@ -325,6 +356,40 @@ mod tests {
 
         assert_eq!(raw.points.len(), 2);
         assert_eq!(raw.name, None);
+    }
+
+    #[test]
+    fn elevation_can_be_filled_in_from_terrain() {
+        let mut raw = parse(
+            r#"<gpx><trk><trkseg>
+              <trkpt lat="1" lon="2"/><trkpt lat="1.001" lon="2"/>
+            </trkseg></trk></gpx>"#,
+        )
+        .expect("valid GPX");
+        assert!(!raw.has_elevation());
+
+        // No terrain data: nothing changes.
+        assert!(!raw.fill_elevation_from(|_| None));
+        assert!(!raw.elevation_from_terrain);
+
+        assert!(raw.fill_elevation_from(|position| Some(position.lat_deg() * 1000.0)));
+        assert!(raw.elevation_from_terrain);
+        let filled = raw.points[1].elevation_m.expect("filled in");
+        assert!((filled - 1001.0).abs() < 1e-6, "{filled}");
+    }
+
+    #[test]
+    fn elevation_in_the_file_is_never_replaced() {
+        let mut raw = parse(
+            r#"<gpx><trk><trkseg>
+              <trkpt lat="1" lon="2"><ele>50</ele></trkpt><trkpt lat="1.001" lon="2"/>
+            </trkseg></trk></gpx>"#,
+        )
+        .expect("valid GPX");
+
+        assert!(!raw.fill_elevation_from(|_| Some(999.0)));
+        assert_eq!(raw.points[0].elevation_m, Some(50.0));
+        assert_eq!(raw.points[1].elevation_m, None);
     }
 
     #[test]

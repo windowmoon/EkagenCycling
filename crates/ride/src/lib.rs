@@ -127,6 +127,25 @@ impl Ride {
         }
     }
 
+    /// Replaces what drives the ride, keeping the position, the speed and
+    /// the clock. Used to change the speed of a constant-speed playback.
+    pub fn set_propulsion(&mut self, propulsion: Box<dyn Propulsion>) {
+        self.propulsion = propulsion;
+    }
+
+    /// Moves the rider to `distance_m` from the start, at a standstill,
+    /// without changing the clock. A development aid for looking at a
+    /// particular part of a route.
+    pub fn jump_to(&mut self, distance_m: f64) {
+        if !distance_m.is_finite() {
+            return;
+        }
+        let length_m = self.route.length_m();
+        self.distance_m = distance_m.clamp(0.0, length_m);
+        self.speed_mps = 0.0;
+        self.finished = self.distance_m >= length_m;
+    }
+
     /// The route being ridden.
     pub fn route(&self) -> &Route {
         &self.route
@@ -194,6 +213,7 @@ mod tests {
             format: RouteFormat::Gpx,
             name: None,
             points,
+            elevation_from_terrain: false,
         };
         Route::from_raw(&raw, &NormalizeSettings::default()).expect("a rideable route")
     }
@@ -318,6 +338,42 @@ mod tests {
             smooth.distance_m(),
             choppy.distance_m()
         );
+    }
+
+    #[test]
+    fn the_propulsion_can_be_replaced_mid_ride() {
+        let mut ride = Ride::new(
+            route(5000.0, 0.0),
+            Box::new(ConstantSpeed { speed_mps: 5.0 }),
+        );
+        ride.advance(10.0, None);
+        let before = ride.distance_m();
+
+        ride.set_propulsion(Box::new(ConstantSpeed { speed_mps: 10.0 }));
+        ride.advance(10.0, None);
+
+        assert_eq!(ride.speed_mps(), 10.0);
+        assert!((ride.elapsed_s() - 20.0).abs() < 1e-9);
+        // The first slice after the change averages the old and new speed.
+        assert!((ride.distance_m() - before - 100.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn jumping_moves_the_rider_without_moving_the_clock() {
+        let mut ride = power_ride(route(5000.0, 0.0));
+        ride.advance(5.0, Some(200.0));
+        let elapsed = ride.elapsed_s();
+
+        ride.jump_to(3000.0);
+        assert_eq!(ride.distance_m(), 3000.0);
+        assert_eq!(ride.speed_mps(), 0.0);
+        assert_eq!(ride.elapsed_s(), elapsed);
+        assert!(!ride.is_finished());
+
+        ride.jump_to(1e9);
+        assert!(ride.is_finished());
+        ride.jump_to(f64::NAN);
+        assert_eq!(ride.distance_m(), ride.route().length_m());
     }
 
     #[test]
