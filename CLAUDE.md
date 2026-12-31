@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナーと連携し、GPX/TCX のルートを OSM と標高データから手続き型生成した 3D 世界で走るデスクトップアプリ(Rust + Bevy)。GitHub で OSS として公開する(MIT と Apache 2.0 のデュアルライセンス)。
 
-**現時点は M1 と M3 を実装済み(M2 の Bluetooth は後回し)。** ルートファイルを与えると、道路と周囲の地形を 3D で描き、一人称視点でルート上を進む。
+**現時点は M1、M3、M4 の前半を実装済み(M2 の Bluetooth は最後に回す)。** ルートファイルを与えると、標高タイルと地図データを必要に応じて取得し、道路、地形、土地利用(森林、農地、水域など)、森林の樹木を 3D で描き、一人称視点でルート上を進む。
 
 ```
 ekagencycling                                  # 診断画面(立方体、GPU、Bluetooth の確認結果)
@@ -15,7 +15,7 @@ ekagencycling --simulated-input <ROUTE>        # キーボードで設定した�
 ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画の余力を FPS で見る
 ```
 
-ルートの選択画面、機器の接続画面、HUD、建物や樹木、地図データはまだない。
+ルートの選択画面、機器の接続画面、HUD、建物、データ取得ツールはまだない。
 
 クレート(`crates/<名前>`、パッケージ名は `ekagen_<名前>`)。Bevy に依存するのは `app` だけ:
 
@@ -25,16 +25,19 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - `ride`: 走行の進行(`Ride`)。位置を進める仕組みは `Propulsion` トレイトで差し替える(物理モデルか一定速度か)。
 - `terrain`: 標高タイル(`Tile`、`TileStore`)と、標高の供給元のトレイト(`ElevationSource`)。
 - `datastore`: データの置き場所の構成と目録(`manifest.json`)。
-- `datafetch`: 標高タイルの取得。通信は `Transport` トレイト越しで、試験は模擬の通信を使う。
-- `worldgen`: 道路と地形のメッシュの生成(`World`)。頂点データを素の配列で返し、Bevy の型は使わない。
+- `datafetch`: 標高タイル、Geofabrik の地域の一覧、地域ファイル(.osm.pbf)の取得。通信は `Transport` トレイト越しで、試験は模擬の通信を使う。
+- `osm_extract`: 地域ファイルから、ルート沿いの帯(`Band`)にある要素を抜き出す(`extract`)。結果は独自の形式(`MapData`)で保存する。
+- `worldgen`: 道路、地形、樹木のメッシュの生成(`World`)。地表の種類の判定(`landcover`)と、固定アルゴリズムの乱数(`hash`)を持つ。頂点データを素の配列で返し、Bevy の型は使わない。
 - `trainer`: 機器の値(`Readings`)、模擬入力(`simulated`)、Bluetooth の可用性の確認(`probe`)。
 - `app`: Bevy アプリ本体(実行ファイル `ekagencycling`)。`prepare`(ルートの準備を別スレッドで行う)、`ride_screen`(走行の進行と文字の表示)、`world_view`(3D の描画)。
 
-- 仕様書 3.3節のほかのクレート(`osm_extract`、`datatool`、`ridelog`)は、まだ作っていない。
-- 実機での確認状況は、仕様書 12章にある。M3 の描画は Windows(Intel Iris Xe)で確認済み。垂直同期なし・1280×720 で、描画距離 1,000〜3,500 m のとき約 80〜65 fps(道路と地形だけの状態)。
+- 仕様書 3.3節のほかのクレート(`datatool`、`ridelog`)は、まだ作っていない。
+- 実機での確認状況は、仕様書 12章にある。M3 の描画は Windows(Intel Iris Xe)で確認済み。M4 の土地利用と樹木の見た目は、まだ誰も画面で見ていない。
+- `osm_extract` の試験用の .osm.pbf は、`crates/osm_extract/tests/data/make_fixture.py` が生成する人工のデータ。OSM の実データはリポジトリに入れない。
+- `MapData` の型や抽出の内容を変えたら、`osm_extract::FORMAT_VERSION` を上げる(保存済みのファイルが切り出し直される)。`worldgen::hash` の計算は変えない(同じ種から同じ世界にならなくなる)。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない。
 
-- `ekagencycling.md`: 仕様書(版0.32)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.33)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 

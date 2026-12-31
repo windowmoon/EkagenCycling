@@ -1,5 +1,7 @@
 //! Terrain meshes.
 
+use crate::hash::{hash, unit, unit_at};
+use crate::landcover::{Cover, CoverAt};
 use crate::mesh::{MeshData, normalize};
 use crate::world::{World, WorldPoint};
 
@@ -13,9 +15,34 @@ pub struct ChunkId {
 }
 
 /// Colours, in linear RGB.
-const GRASS: [f64; 3] = [0.20, 0.33, 0.12];
 const ROCK: [f64; 3] = [0.30, 0.28, 0.25];
 const VERGE: [f64; 3] = [0.27, 0.25, 0.17];
+
+/// The colour of the ground under each kind of cover, in linear RGB.
+fn cover_color(cover: Cover) -> [f64; 3] {
+    match cover {
+        // Where nothing is mapped, plain grass.
+        Cover::Unknown => [0.20, 0.33, 0.12],
+        Cover::Forest => [0.07, 0.15, 0.06],
+        Cover::Farmland => [0.36, 0.36, 0.15],
+        Cover::Orchard => [0.20, 0.30, 0.11],
+        Cover::Vineyard => [0.27, 0.31, 0.13],
+        Cover::Grass => [0.24, 0.40, 0.13],
+        Cover::Scrub => [0.24, 0.28, 0.14],
+        Cover::Sand => [0.60, 0.52, 0.36],
+        Cover::Rock => [0.34, 0.32, 0.30],
+        Cover::Wetland => [0.15, 0.24, 0.17],
+        Cover::Glacier => [0.84, 0.88, 0.92],
+        Cover::Water => [0.06, 0.18, 0.30],
+        Cover::Residential => [0.33, 0.35, 0.29],
+        Cover::Commercial => [0.39, 0.38, 0.36],
+        Cover::Industrial => [0.36, 0.35, 0.36],
+    }
+}
+
+/// Salts for the different uses of random numbers in this module.
+const SALT_SHADE: u64 = 1;
+const SALT_FIELD: u64 = 2;
 
 impl World {
     /// The length of a terrain chunk's side, in metres.
@@ -109,7 +136,13 @@ impl World {
                 // In render axes (x east, y up, z south).
                 let normal = normalize([-d_east, 1.0, d_north]);
                 let steepness = d_east.hypot(d_north);
-                let color = ground_color(point, steepness, here.road_influence);
+                let color = ground_color(
+                    self.settings.seed,
+                    point,
+                    steepness,
+                    here.road_influence,
+                    here.cover,
+                );
                 mesh.push_vertex(point.relative_to(origin), normal, color);
             }
         }
@@ -128,36 +161,42 @@ impl World {
     }
 }
 
-/// The colour of the ground: grass, turning to rock where it is steep and
-/// to a bare verge next to the road, with a little variation so that large
-/// areas are not perfectly uniform.
-fn ground_color(point: WorldPoint, steepness: f64, road_influence: f64) -> [f32; 4] {
-    // Rock starts to show at a 45% slope and takes over at 90%.
-    let rock = ((steepness - 0.45) / 0.45).clamp(0.0, 1.0);
+/// The colour of the ground: the colour of its cover, turning to rock where
+/// it is steep and to a bare verge next to the road, with a little
+/// variation so that large areas are not perfectly uniform.
+fn ground_color(
+    seed: u64,
+    point: WorldPoint,
+    steepness: f64,
+    road_influence: f64,
+    cover: CoverAt,
+) -> [f32; 4] {
+    let mut base = cover_color(cover.cover);
+    // Give each field its own tint, so that farmland looks like a
+    // patchwork rather than one sheet.
+    if matches!(
+        cover.cover,
+        Cover::Farmland | Cover::Orchard | Cover::Vineyard
+    ) {
+        let tint = 0.8 + 0.4 * unit(hash(seed, cover.id, 0, SALT_FIELD));
+        base = [base[0] * tint, base[1] * (0.5 + tint / 2.0), base[2] * tint];
+    }
+    // Rock shows through on steep ground, starting at a 45% slope and
+    // taking over at 90%. Water and ice stay as they are.
+    let rock = match cover.cover {
+        Cover::Water | Cover::Glacier => 0.0,
+        _ => ((steepness - 0.45) / 0.45).clamp(0.0, 1.0),
+    };
     let verge = road_influence.clamp(0.0, 1.0) * 0.7;
-    let shade = 0.9 + 0.2 * variation(point.east_m, point.north_m);
+    let shade = 0.9 + 0.2 * unit_at(seed, point.east_m, point.north_m, SALT_SHADE);
     let mut color = [0.0; 4];
     for channel in 0..3 {
-        let base = GRASS[channel] + (ROCK[channel] - GRASS[channel]) * rock;
-        let mixed = base + (VERGE[channel] - base) * verge;
+        let rocky = base[channel] + (ROCK[channel] - base[channel]) * rock;
+        let mixed = rocky + (VERGE[channel] - rocky) * verge;
         color[channel] = (mixed * shade) as f32;
     }
     color[3] = 1.0;
     color
-}
-
-/// A repeatable pseudo-random value in `0..1` for a position, the same on
-/// every platform. Only integer arithmetic is used, on the position rounded
-/// to the decimetre, so the result does not depend on floating-point
-/// details.
-fn variation(east_m: f64, north_m: f64) -> f64 {
-    let x = (east_m * 10.0).round() as i64 as u64;
-    let y = (north_m * 10.0).round() as i64 as u64;
-    let mut hash = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ y.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    hash ^= hash >> 29;
-    hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    hash ^= hash >> 32;
-    (hash >> 11) as f64 / (1u64 << 53) as f64
 }
 
 #[cfg(test)]
@@ -291,12 +330,69 @@ mod tests {
     }
 
     #[test]
-    fn variation_is_in_range_and_repeatable() {
-        for (x, y) in [(0.0, 0.0), (-1234.5, 987.6), (1e6, -1e6)] {
-            let value = variation(x, y);
-            assert!((0.0..1.0).contains(&value));
-            assert_eq!(value, variation(x, y));
-        }
-        assert_ne!(variation(10.0, 0.0), variation(20.0, 0.0));
+    fn the_ground_takes_the_colour_of_its_cover() {
+        use crate::landcover::test_support::{map_of, rectangle};
+        use crate::world::{World, WorldSettings};
+        use ekagen_osm_extract::AreaKind;
+
+        let route = straight_route(2000.0, 0.0);
+        let projection = projection_of(&route);
+        // Forest in the chunk east of the road, water in the one beyond.
+        let map = map_of(vec![
+            rectangle(&projection, AreaKind::Forest, 1, [320.0, 0.0, 640.0, 320.0]),
+            rectangle(&projection, AreaKind::Water, 2, [640.0, 0.0, 960.0, 320.0]),
+        ]);
+        let world = World::new(
+            &route,
+            flat_terrain(100.0),
+            Some(&map),
+            WorldSettings::default(),
+        );
+        assert!(world.has_landcover());
+
+        // The vertex in the middle of each chunk.
+        let middle = 16 * 33 + 16;
+        let color = |x: i32| world.terrain_chunk_mesh(ChunkId { x, y: 0 }).1.colors[middle];
+        let (forest, water, plain) = (color(1), color(2), color(3));
+
+        // Forest floor is dark green, water is blue, unmapped ground is a
+        // lighter green.
+        assert!(forest[1] > forest[0] && forest[1] > forest[2]);
+        assert!(water[2] > water[0] && water[2] > water[1]);
+        assert!(plain[1] > forest[1] * 1.5, "{plain:?} vs {forest:?}");
+    }
+
+    #[test]
+    fn fields_differ_from_one_another_but_each_is_the_same_every_time() {
+        let point = WorldPoint {
+            east_m: 10.0,
+            north_m: 20.0,
+            up_m: 0.0,
+        };
+        let field = |id: i64| CoverAt {
+            cover: Cover::Farmland,
+            id,
+        };
+        let color = |id: i64| ground_color(5, point, 0.0, 0.0, field(id));
+        assert_eq!(color(1), color(1));
+        assert_ne!(color(1), color(2));
+        // Another seed gives another shade.
+        assert_ne!(color(1), ground_color(6, point, 0.0, 0.0, field(1)));
+    }
+
+    #[test]
+    fn steep_ground_is_rock_but_water_stays_water() {
+        let point = WorldPoint {
+            east_m: 0.0,
+            north_m: 0.0,
+            up_m: 0.0,
+        };
+        let at = |cover: Cover, steepness: f64| {
+            ground_color(0, point, steepness, 0.0, CoverAt { cover, id: 1 })
+        };
+        let (flat, cliff) = (at(Cover::Forest, 0.0), at(Cover::Forest, 1.0));
+        // Rock is much less green than forest floor.
+        assert!(cliff[0] > flat[0] * 2.0, "{cliff:?} vs {flat:?}");
+        assert_eq!(at(Cover::Water, 0.0), at(Cover::Water, 1.0));
     }
 }

@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 ekagen_geo = { workspace = true }
+ekagen_osm_extract = { workspace = true }
 ekagen_route = { workspace = true }
 ekagen_terrain = { workspace = true }
 

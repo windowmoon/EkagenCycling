@@ -5,12 +5,16 @@
 //!
 //! ```text
 //! <data folder>/
-//! ├── manifest.json    the catalogue
-//! └── elevation/       elevation tiles, such as N38E140.hgt
+//! ├── manifest.json            the catalogue
+//! ├── elevation/               elevation tiles, such as N38E140.hgt
+//! └── osm/
+//!     ├── geofabrik-index.json a copy of the provider's list of regions
+//!     ├── regions/             region files as downloaded, such as tohoku.osm.pbf
+//!     └── areas/               the map data cut out for each route
 //! ```
 //!
-//! Map data, generated worlds and the data tool's files will be added here
-//! as later milestones need them.
+//! Generated worlds and the data tool's files will be added here as later
+//! milestones need them.
 //!
 //! Not handled yet: the application and the data tool running at the same
 //! time. Until the data tool exists there is only one writer.
@@ -22,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use ekagen_terrain::{TileId, TileStore};
 
-pub use manifest::{ElevationEntry, ElevationStatus, Manifest, ManifestError};
+pub use manifest::{ElevationEntry, ElevationStatus, Manifest, ManifestError, RegionEntry};
 
 /// The name of the catalogue file.
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -53,6 +57,21 @@ impl DataStore {
     /// The path of one elevation tile's file.
     pub fn elevation_tile_path(&self, tile: TileId) -> PathBuf {
         TileStore::tile_path(&self.elevation_dir(), tile)
+    }
+
+    /// The folder region files of map data are kept in, as downloaded.
+    pub fn regions_dir(&self) -> PathBuf {
+        self.root.join("osm").join("regions")
+    }
+
+    /// The folder the map data cut out for each route is kept in.
+    pub fn areas_dir(&self) -> PathBuf {
+        self.root.join("osm").join("areas")
+    }
+
+    /// The path of the saved copy of the provider's list of regions.
+    pub fn region_index_path(&self) -> PathBuf {
+        self.root.join("osm").join("geofabrik-index.json")
     }
 
     /// The path of the catalogue.

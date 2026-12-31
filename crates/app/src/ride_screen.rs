@@ -71,9 +71,17 @@ struct StartOptions {
 enum RideState {
     /// No ride is in progress. The string says why, for the user.
     Idle(String),
-    /// The route is being prepared. The string is the latest status.
-    Preparing(Preparation, String),
+    /// The route is being prepared.
+    Preparing(Preparation, PrepareStatus),
     Riding(Box<ActiveRide>),
+}
+
+/// How far preparation has got.
+enum PrepareStatus {
+    /// Working. The string says on what.
+    Working(String),
+    /// Waiting for the user to answer this question with Enter or Esc.
+    Asking(String),
 }
 
 /// What drives the ride.
@@ -119,7 +127,7 @@ fn start(options: &Options) -> RideState {
     }
     RideState::Preparing(
         Preparation::start(path.clone(), options.offline),
-        "Starting...".to_owned(),
+        PrepareStatus::Working("Starting...".to_owned()),
     )
 }
 
@@ -185,15 +193,43 @@ fn poll_preparation(
     let RideState::Preparing(preparation, status) = state.as_mut() else {
         return;
     };
-    if keys.just_pressed(KeyCode::Escape) {
-        preparation.skip_download();
+    match status {
+        // Answer the question that is being asked.
+        PrepareStatus::Asking(_) => {
+            let answer =
+                if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+                    Some(true)
+                } else if keys.just_pressed(KeyCode::Escape) {
+                    Some(false)
+                } else {
+                    None
+                };
+            if let Some(yes) = answer {
+                preparation.answer(yes);
+                *status = PrepareStatus::Working("...".to_owned());
+            }
+        }
+        // Otherwise Esc stops a download in progress.
+        PrepareStatus::Working(_) => {
+            if keys.just_pressed(KeyCode::Escape) {
+                preparation.skip_download();
+            }
+        }
     }
     let mut finished = None;
     while let Some(event) = preparation.poll() {
         match event {
             PrepareEvent::Status(text) => {
-                info!("{text}");
-                *status = text;
+                // The progress of a download changes several times a
+                // second; the log only needs the steps.
+                if !text.starts_with("Downloading map data") {
+                    info!("{text}");
+                }
+                *status = PrepareStatus::Working(text);
+            }
+            PrepareEvent::Question(text) => {
+                info!("asking: {text}");
+                *status = PrepareStatus::Asking(text);
             }
             PrepareEvent::Done(prepared) => finished = Some(Ok(*prepared)),
             PrepareEvent::Failed(message) => finished = Some(Err(message)),
@@ -326,7 +362,9 @@ fn update_panel(
     };
     let rendered = match state.as_ref() {
         RideState::Idle(message) => message.clone(),
-        RideState::Preparing(_, status) => status.clone(),
+        RideState::Preparing(_, PrepareStatus::Working(text) | PrepareStatus::Asking(text)) => {
+            text.clone()
+        }
         RideState::Riding(active) => {
             let mut data = PanelData::from_ride(active);
             data.draw_distance_m = draw_distance.map(|distance| distance.metres);

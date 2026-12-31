@@ -344,6 +344,19 @@ mod tests {
                 }),
             }
         }
+
+        fn head(&self, _: &str) -> Result<crate::FileInfo, TransportError> {
+            unreachable!("tiles are fetched with GET")
+        }
+
+        fn get_stream(
+            &self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<&str>,
+        ) -> Result<crate::StreamResponse, TransportError> {
+            unreachable!("tiles are fetched with GET")
+        }
     }
 
     const BASE: &str = "https://tiles.invalid/skadi";

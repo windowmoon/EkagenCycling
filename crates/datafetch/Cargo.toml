@@ -12,12 +12,16 @@ publish.workspace = true
 [dependencies]
 ekagen_datastore = { workspace = true }
 ekagen_terrain = { workspace = true }
+ekagen_geo = { workspace = true }
 flate2 = { workspace = true }
+md-5 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 rustls = { workspace = true }
 ureq = { workspace = true }
 
 [dev-dependencies]
-ekagen_geo = { workspace = true }
+ekagen_osm_extract = { workspace = true }
 
 [lints]
 workspace = true

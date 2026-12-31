@@ -11,9 +11,10 @@ individual buildings do not. *Ekagen* (いいかげん) means "rough and ready",
 which is the idea.
 
 > **Status: early development.** The application can load a route, draw the
-> road and the terrain around it, and move along the road at a constant
-> speed or with power set from the keyboard. There are no buildings or trees
-> yet, and trainers are not supported yet.
+> road, the terrain and the land around it (forests with trees, farmland,
+> water), and move along the road at a constant speed or with power set
+> from the keyboard. There are no buildings yet, and trainers are not
+> supported yet.
 
 ## Planned features
 
@@ -65,14 +66,24 @@ elevation, climbing and time.
 
 #### Downloads
 
-The terrain comes from elevation data that is downloaded the first time a
-route needs it: one file of up to about 15 MB per square degree, kept in the
-data folder described below. Nothing is downloaded once the data for a route
-is there, and nothing is ever downloaded during a ride. Press Esc to skip a
-download, or start with `--offline` to forbid downloading; the ground is
-then shaped from the road alone.
+The world is built from two kinds of data, downloaded the first time a
+route needs them and kept in the data folder described below:
 
-The only thing sent to the server is the request for those files. Your
+- **Elevation**, for the shape of the terrain: one file of up to about
+  15 MB per square degree. Downloaded without asking.
+- **Map data**, for forests, fields and water: one file per region, from
+  [Geofabrik](https://download.geofabrik.de/). These are large (about
+  280 MB for the Tōhoku region of Japan, several gigabytes for some
+  countries), so the application shows the size and asks first. Press
+  Enter to download or Esc to ride without it.
+
+Nothing is downloaded once the data for a route is there, and nothing is
+ever downloaded during a ride. Press Esc to stop a download; a map data
+download continues from where it stopped the next time. Start with
+`--offline` to forbid downloading altogether. Without elevation the ground
+is shaped from the road alone, and without map data it is plain grass.
+
+The only thing sent to the servers is the request for those files. Your
 route is not sent anywhere, though the files requested do reveal roughly
 which part of the world the route is in.
 
@@ -111,8 +122,8 @@ A GPU with Vulkan support and its driver are required.
 | macOS   | `~/Library/Application Support/EkagenCycling` |
 | Linux   | `~/.local/share/EkagenCycling`                |
 
-Downloaded elevation data is in the `elevation` folder there, and log files
-are in the `logs` folder. `ekagencycling.log` is the current
+Downloaded elevation data is in the `elevation` folder there, map data in
+the `osm` folder, and log files in the `logs` folder. `ekagencycling.log` is the current
 run and `ekagencycling.previous.log` is the run before it.
 
 ## Building from source
@@ -144,6 +155,10 @@ cargo deny check
 ```
 
 ## Data sources
+
+Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+contributors, available under the Open Database License, downloaded as
+regional extracts from [Geofabrik](https://download.geofabrik.de/).
 
 Elevation data comes from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles),
 which combines data from many agencies. See [`docs/CREDITS.md`](docs/CREDITS.md)

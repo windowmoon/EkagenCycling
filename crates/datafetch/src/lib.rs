@@ -1,7 +1,8 @@
 //! Downloads and verifies the data the application needs.
 //!
-//! So far this covers elevation tiles only. Map data comes with milestone
-//! M4.
+//! Two kinds of data are fetched: elevation tiles (see [`fetch_elevation_tiles`])
+//! and OpenStreetMap region files from Geofabrik (see [`RegionIndex`] and
+//! [`fetch_region_file`]).
 //!
 //! The servers are free services run by third parties, so this crate is
 //! careful with them (spec 4.5.3): it identifies itself, opens few
@@ -13,12 +14,16 @@
 
 mod elevation;
 mod http;
+mod region_download;
+mod regions;
 
 pub use elevation::{
     ElevationProgress, FetchReport, TileOutcome, fetch_elevation_tiles, missing_elevation_tiles,
     tile_url,
 };
 pub use http::UreqTransport;
+pub use region_download::{RegionOutcome, RegionProgress, fetch_region_file, region_file_size};
+pub use regions::{Region, RegionIndex, RegionIndexError, fetch_region_index};
 
 use std::fmt;
 use std::time::Duration;
@@ -43,10 +48,47 @@ impl fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
-/// Fetches URLs.
+/// What a server says about a file, without its contents.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileInfo {
+    pub status: u16,
+    /// The size of the response body in bytes, if the server said.
+    pub content_length: Option<u64>,
+    /// The server's version tag for the file, used to resume a download
+    /// only if the file has not changed in the meantime.
+    pub etag: Option<String>,
+    /// When the file was last changed, as the server words it.
+    pub last_modified: Option<String>,
+}
+
+/// A response whose body is read piece by piece, for files too large to
+/// hold in memory.
+pub struct StreamResponse {
+    pub info: FileInfo,
+    pub body: Box<dyn std::io::Read + Send>,
+}
+
+/// Fetches URLs. Redirects are followed.
 pub trait Transport: Send + Sync {
     /// Performs an HTTP GET and returns the response whatever its status.
+    /// For small files only: the whole body is held in memory.
     fn get(&self, url: &str) -> Result<HttpResponse, TransportError>;
+
+    /// Asks about a file without downloading it (HTTP HEAD).
+    fn head(&self, url: &str) -> Result<FileInfo, TransportError>;
+
+    /// Starts an HTTP GET whose body is read as a stream.
+    ///
+    /// With `resume_from`, asks for the file from that byte on. `if_unchanged`
+    /// is the `etag` from the earlier, interrupted download: the server
+    /// then sends the rest (status 206) only if the file is still the same,
+    /// and the whole file (status 200) otherwise.
+    fn get_stream(
+        &self,
+        url: &str,
+        resume_from: Option<u64>,
+        if_unchanged: Option<&str>,
+    ) -> Result<StreamResponse, TransportError>;
 }
 
 /// The settings for downloading.
@@ -65,6 +107,11 @@ pub struct FetchSettings {
     pub retry_backoff: Duration,
     /// How many downloads run at once.
     pub concurrency: usize,
+    /// The URL of Geofabrik's machine-readable list of regions.
+    pub region_index_url: String,
+    /// How long a saved copy of that list is used before it is fetched
+    /// again, when a download is needed anyway.
+    pub region_index_max_age: Duration,
 }
 
 impl Default for FetchSettings {
@@ -74,6 +121,8 @@ impl Default for FetchSettings {
             max_attempts: 3,
             retry_backoff: Duration::from_secs(2),
             concurrency: 2,
+            region_index_url: "https://download.geofabrik.de/index-v1.json".to_owned(),
+            region_index_max_age: Duration::from_secs(30 * 24 * 3600),
         }
     }
 }

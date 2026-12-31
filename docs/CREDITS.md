@@ -15,6 +15,17 @@ Bevy.
 
 ## Data sources
 
+### Map data: OpenStreetMap
+
+Map data © OpenStreetMap contributors, available under the Open Database
+License (ODbL) 1.0: <https://www.openstreetmap.org/copyright>.
+
+The data is downloaded on demand as regional extracts from Geofabrik
+(<https://download.geofabrik.de/>). The project does not redistribute it;
+each user's copy comes directly from the provider. The application shows
+"Map data © OpenStreetMap contributors" on screen whenever the data is in
+use.
+
 ### Elevation: Terrain Tiles
 
 Elevation data is downloaded on demand from Terrain Tiles, hosted on Amazon

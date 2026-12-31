@@ -11,12 +11,15 @@
 //!
 //! # Loading
 //!
-//! The road is built once when the ride starts. Terrain is built in square
-//! chunks on background threads as the rider approaches, and removed once
-//! it is far behind, so that neither memory nor frame time grows with the
-//! length of the route (spec 5.8).
+//! The road is built once when the ride starts. Terrain and trees are built
+//! in square chunks on background threads as the rider approaches, and
+//! removed once they are far behind, so that neither memory nor frame time
+//! grows with the length of the route (spec 5.8).
+//!
+//! Trees are drawn close to the rider only, and thinned out with distance
+//! (spec 5.5). Beyond that a forest is just dark ground.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -36,8 +39,13 @@ const EYE_HEIGHT_M: f64 = 1.5;
 const LOOK_AHEAD_M: f64 = 20.0;
 /// The colour of the sky and of the haze that hides the edge of the world.
 const SKY: Color = Color::srgb(0.58, 0.74, 0.90);
-/// How many terrain chunks may be waiting to be built at once.
+/// How many chunks may be waiting to be built at once.
 const MAX_PENDING_CHUNKS: usize = 24;
+/// How far away trees are drawn at each level of detail, in metres,
+/// nearest first. Level 0 draws every tree; see
+/// `ekagen_worldgen::vegetation::TREE_DENSITIES`. Beyond the last distance
+/// no trees are drawn.
+const TREE_LEVEL_DISTANCES_M: [f64; 3] = [250.0, 600.0, 1100.0];
 
 pub struct WorldViewPlugin;
 
@@ -51,8 +59,8 @@ impl Plugin for WorldViewPlugin {
                 (
                     start_world,
                     change_draw_distance,
-                    request_terrain,
-                    receive_terrain,
+                    request_chunks,
+                    receive_chunks,
                     place_everything,
                 )
                     .chain()
@@ -95,35 +103,67 @@ struct Sea;
 #[derive(Component)]
 struct TerrainChunk;
 
-/// The state of the terrain around the rider.
+/// The trees of a chunk that are on screen.
+#[derive(Component)]
+struct TreeChunk;
+
+/// Something for a background thread to build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Terrain(ChunkId),
+    /// The trees of a chunk at a level of detail.
+    Trees(ChunkId, usize),
+}
+
+/// What a background thread built.
+struct Built {
+    job: Job,
+    /// The origin and the mesh, or `None` if there was nothing to draw (a
+    /// chunk without trees).
+    mesh: Option<(WorldPoint, MeshData)>,
+}
+
+/// The state of the terrain and the trees around the rider.
 #[derive(Resource)]
-struct TerrainLoader {
+struct ChunkLoader {
     world: Arc<World>,
-    /// Chunks that have been asked for or are on screen.
-    chunks: HashMap<ChunkId, ChunkState>,
-    requests: Sender<ChunkId>,
-    results: Mutex<Receiver<BuiltChunk>>,
+    /// Terrain chunks that have been asked for or are on screen.
+    terrain: HashMap<ChunkId, TerrainState>,
+    /// The trees of the chunks near the rider.
+    trees: HashMap<ChunkId, TreeState>,
+    jobs: Sender<Job>,
+    results: Mutex<Receiver<Built>>,
     material: Handle<StandardMaterial>,
 }
 
-enum ChunkState {
+enum TerrainState {
     Pending,
     Loaded(Entity),
 }
 
-struct BuiltChunk {
-    id: ChunkId,
-    origin: WorldPoint,
-    mesh: MeshData,
+/// The trees of one chunk.
+struct TreeState {
+    /// The level of detail on screen and its entity. The entity is `None`
+    /// for a chunk that has no trees at that level.
+    shown: Option<(usize, Option<Entity>)>,
+    /// The level of detail that has been asked for and not yet arrived.
+    pending: Option<usize>,
 }
 
-impl TerrainLoader {
-    /// How many terrain chunks have been requested but not yet built.
+impl ChunkLoader {
+    /// How many chunks have been requested but not yet built.
     fn pending(&self) -> usize {
-        self.chunks
+        let terrain = self
+            .terrain
             .values()
-            .filter(|state| matches!(state, ChunkState::Pending))
-            .count()
+            .filter(|state| matches!(state, TerrainState::Pending))
+            .count();
+        let trees = self
+            .trees
+            .values()
+            .filter(|state| state.pending.is_some())
+            .count();
+        terrain + trees
     }
 }
 
@@ -182,12 +222,20 @@ fn to_bevy_mesh(data: MeshData) -> Mesh {
     .with_inserted_indices(Indices::U32(data.indices))
 }
 
+/// The level of detail for trees at a distance, or `None` if trees are not
+/// drawn that far away.
+fn tree_level(distance_m: f64) -> Option<usize> {
+    TREE_LEVEL_DISTANCES_M
+        .iter()
+        .position(|&limit| distance_m <= limit)
+}
+
 /// When a ride begins: builds the road, creates the sea, and starts the
-/// threads that build terrain.
+/// threads that build terrain and trees.
 fn start_world(
     mut commands: Commands,
     view: Option<Res<RideView>>,
-    loader: Option<Res<TerrainLoader>>,
+    loader: Option<Res<ChunkLoader>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -218,8 +266,8 @@ fn start_world(
 
     if world.has_terrain() {
         // Terrain below sea level is under water. One large flat square
-        // that follows the rider stands in for the sea and for lakes at sea
-        // level; real water bodies come with the map data.
+        // that follows the rider stands in for the sea; lakes and rivers
+        // are coloured on the ground from the map data.
         commands.spawn((
             Sea,
             Mesh3d(meshes.add(Plane3d::default().mesh().size(60_000.0, 60_000.0))),
@@ -232,56 +280,79 @@ fn start_world(
         ));
     }
 
-    let terrain_material = materials.add(StandardMaterial {
+    if world.has_landcover() {
+        // Required wherever OpenStreetMap data is shown (spec 11).
+        commands.spawn((
+            Text::new("Map data © OpenStreetMap contributors"),
+            TextFont {
+                font_size: bevy::text::FontSize::Px(13.0),
+                ..default()
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(6.0),
+                right: Val::Px(10.0),
+                ..default()
+            },
+        ));
+    }
+
+    // Terrain and trees share one material: both are coloured per vertex.
+    let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 1.0,
         reflectance: 0.1,
         ..default()
     });
-    let (requests, request_receiver) = mpsc::channel::<ChunkId>();
-    let (result_sender, results) = mpsc::channel::<BuiltChunk>();
-    let request_receiver = Arc::new(Mutex::new(request_receiver));
+    let (jobs, job_receiver) = mpsc::channel::<Job>();
+    let (result_sender, results) = mpsc::channel::<Built>();
+    let job_receiver = Arc::new(Mutex::new(job_receiver));
     let workers = std::thread::available_parallelism()
         .map(|count| count.get().saturating_sub(2).clamp(1, 4))
         .unwrap_or(1);
     for worker in 0..workers {
         let world = Arc::clone(&world);
-        let requests = Arc::clone(&request_receiver);
+        let jobs = Arc::clone(&job_receiver);
         let results = result_sender.clone();
         let spawned = std::thread::Builder::new()
-            .name(format!("terrain-{worker}"))
+            .name(format!("world-{worker}"))
             .spawn(move || {
                 loop {
-                    // Hold the lock only while taking a request, not while
+                    // Hold the lock only while taking a job, not while
                     // building.
-                    let next = requests
+                    let next = jobs
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .recv();
-                    let Ok(id) = next else {
+                    let Ok(job) = next else {
                         return; // The application is closing.
                     };
-                    let (origin, mesh) = world.terrain_chunk_mesh(id);
-                    if results.send(BuiltChunk { id, origin, mesh }).is_err() {
+                    let mesh = match job {
+                        Job::Terrain(id) => Some(world.terrain_chunk_mesh(id)),
+                        Job::Trees(id, level) => world.vegetation_chunk_mesh(id, level),
+                    };
+                    if results.send(Built { job, mesh }).is_err() {
                         return;
                     }
                 }
             });
         if let Err(error) = spawned {
-            error!("could not start a terrain thread: {error}");
+            error!("could not start a world-building thread: {error}");
         }
     }
     info!(
-        "world started: {} road chunk(s), {workers} terrain thread(s), terrain data: {}",
+        "world started: {} road chunk(s), {workers} building thread(s), terrain data: {}, map data: {}",
         world.road_chunk_count(),
-        if world.has_terrain() { "yes" } else { "no" }
+        if world.has_terrain() { "yes" } else { "no" },
+        if world.has_landcover() { "yes" } else { "no" }
     );
-    commands.insert_resource(TerrainLoader {
+    commands.insert_resource(ChunkLoader {
         world,
-        chunks: HashMap::new(),
-        requests,
+        terrain: HashMap::new(),
+        trees: HashMap::new(),
+        jobs,
         results: Mutex::new(results),
-        material: terrain_material,
+        material,
     });
 }
 
@@ -311,91 +382,164 @@ fn change_draw_distance(
     }
 }
 
-/// Asks for the terrain chunks that have come into range and removes the
-/// ones that have gone out of it.
-fn request_terrain(
+/// Asks for the terrain and the trees that have come into range and
+/// removes what has gone out of it.
+fn request_chunks(
     mut commands: Commands,
     view: Option<Res<RideView>>,
-    loader: Option<ResMut<TerrainLoader>>,
+    loader: Option<ResMut<ChunkLoader>>,
     distance: Res<DrawDistance>,
     mut ready: ResMut<WorldReady>,
 ) {
     let (Some(view), Some(mut loader)) = (view, loader) else {
         return;
     };
-    let rider = loader.world.pose_at(view.distance_m).position;
-    let wanted = loader
-        .world
-        .terrain_chunks_near(rider.east_m, rider.north_m, distance.metres);
+    let loader = &mut *loader;
+    let world = Arc::clone(&loader.world);
+    let rider = world.pose_at(view.distance_m).position;
+    let chunk_size = world.terrain_chunk_size_m();
+    let near = |radius_m: f64| world.terrain_chunks_near(rider.east_m, rider.north_m, radius_m);
 
+    // --- Terrain ---
     // Remove chunks well outside the range. The extra margin stops chunks
     // at the edge from being built and removed over and over.
-    let keep_m = distance.metres + loader.world.terrain_chunk_size_m();
-    let keep: std::collections::HashSet<ChunkId> = loader
-        .world
-        .terrain_chunks_near(rider.east_m, rider.north_m, keep_m)
-        .into_iter()
-        .collect();
-    loader.chunks.retain(|id, state| {
+    let keep: HashSet<ChunkId> = near(distance.metres + chunk_size).into_iter().collect();
+    loader.terrain.retain(|id, state| {
         if keep.contains(id) {
             return true;
         }
-        if let ChunkState::Loaded(entity) = state {
+        if let TerrainState::Loaded(entity) = state {
             commands.entity(*entity).despawn();
         }
         // A pending chunk that is no longer wanted is dropped when it
         // arrives.
         false
     });
-
     // Ask for the nearest missing chunks first, a limited number at a time
     // so that the queue can follow the rider.
     let mut pending = loader.pending();
     let mut missing = 0;
-    for id in wanted {
-        if loader.chunks.contains_key(&id) {
+    for id in near(distance.metres) {
+        if loader.terrain.contains_key(&id) {
             continue;
         }
         missing += 1;
-        if pending < MAX_PENDING_CHUNKS && loader.requests.send(id).is_ok() {
-            loader.chunks.insert(id, ChunkState::Pending);
+        if pending < MAX_PENDING_CHUNKS && loader.jobs.send(Job::Terrain(id)).is_ok() {
+            loader.terrain.insert(id, TerrainState::Pending);
             pending += 1;
         }
     }
+
+    // --- Trees ---
+    if world.has_landcover() {
+        let tree_range = TREE_LEVEL_DISTANCES_M[TREE_LEVEL_DISTANCES_M.len() - 1];
+        let keep: HashSet<ChunkId> = near(tree_range + chunk_size).into_iter().collect();
+        loader.trees.retain(|id, state| {
+            if keep.contains(id) {
+                return true;
+            }
+            if let Some((_, Some(entity))) = state.shown {
+                commands.entity(entity).despawn();
+            }
+            false
+        });
+        for id in near(tree_range) {
+            // The distance from the rider to the nearest part of the chunk.
+            let (west, south) = (f64::from(id.x) * chunk_size, f64::from(id.y) * chunk_size);
+            let nearest_east = rider.east_m.clamp(west, west + chunk_size);
+            let nearest_north = rider.north_m.clamp(south, south + chunk_size);
+            let chunk_distance = (nearest_east - rider.east_m).hypot(nearest_north - rider.north_m);
+            let Some(wanted) = tree_level(chunk_distance) else {
+                continue;
+            };
+            let state = loader.trees.entry(id).or_insert(TreeState {
+                shown: None,
+                pending: None,
+            });
+            let shown = state.shown.map(|(level, _)| level);
+            if shown == Some(wanted) || state.pending == Some(wanted) {
+                continue;
+            }
+            missing += 1;
+            // Only one request per chunk at a time; a newer level is asked
+            // for once the pending one has arrived.
+            if state.pending.is_none()
+                && pending < MAX_PENDING_CHUNKS
+                && loader.jobs.send(Job::Trees(id, wanted)).is_ok()
+            {
+                state.pending = Some(wanted);
+                pending += 1;
+            }
+        }
+    }
+
     ready.0 = missing == 0 && pending == 0;
 }
 
-/// Puts finished terrain chunks on screen.
-fn receive_terrain(
+/// Puts finished chunks on screen.
+fn receive_chunks(
     mut commands: Commands,
-    loader: Option<ResMut<TerrainLoader>>,
+    loader: Option<ResMut<ChunkLoader>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let Some(mut loader) = loader else {
         return;
     };
-    let built: Vec<BuiltChunk> = {
+    let loader = &mut *loader;
+    let built: Vec<Built> = {
         let results = loader
             .results
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         results.try_iter().collect()
     };
-    for chunk in built {
-        // Only chunks that are still wanted.
-        if !matches!(loader.chunks.get(&chunk.id), Some(ChunkState::Pending)) {
-            continue;
+    for Built { job, mesh } in built {
+        match job {
+            Job::Terrain(id) => {
+                // Only chunks that are still wanted.
+                if !matches!(loader.terrain.get(&id), Some(TerrainState::Pending)) {
+                    continue;
+                }
+                let Some((origin, mesh)) = mesh else {
+                    continue;
+                };
+                let entity = commands
+                    .spawn((
+                        TerrainChunk,
+                        Mesh3d(meshes.add(to_bevy_mesh(mesh))),
+                        MeshMaterial3d(loader.material.clone()),
+                        WorldAnchor(origin),
+                        Transform::default(),
+                    ))
+                    .id();
+                loader.terrain.insert(id, TerrainState::Loaded(entity));
+            }
+            Job::Trees(id, level) => {
+                let Some(state) = loader.trees.get_mut(&id) else {
+                    continue; // The chunk went out of range meanwhile.
+                };
+                if state.pending != Some(level) {
+                    continue;
+                }
+                state.pending = None;
+                // Replace the trees shown so far with the new level.
+                if let Some((_, Some(old))) = state.shown {
+                    commands.entity(old).despawn();
+                }
+                let entity = mesh.map(|(origin, mesh)| {
+                    commands
+                        .spawn((
+                            TreeChunk,
+                            Mesh3d(meshes.add(to_bevy_mesh(mesh))),
+                            MeshMaterial3d(loader.material.clone()),
+                            WorldAnchor(origin),
+                            Transform::default(),
+                        ))
+                        .id()
+                });
+                state.shown = Some((level, entity));
+            }
         }
-        let entity = commands
-            .spawn((
-                TerrainChunk,
-                Mesh3d(meshes.add(to_bevy_mesh(chunk.mesh))),
-                MeshMaterial3d(loader.material.clone()),
-                WorldAnchor(chunk.origin),
-                Transform::default(),
-            ))
-            .id();
-        loader.chunks.insert(chunk.id, ChunkState::Loaded(entity));
     }
 }
 
@@ -454,6 +598,7 @@ mod tests {
     use super::*;
     use bevy::asset::AssetPlugin;
     use ekagen_geo::LatLon;
+    use ekagen_osm_extract::{Area, AreaKind, Coord, MapData};
     use ekagen_route::{NormalizeSettings, RawPoint, RawRoute, Route, RouteFormat};
     use ekagen_terrain::ElevationSource;
     use ekagen_worldgen::WorldSettings;
@@ -461,7 +606,7 @@ mod tests {
 
     /// A straight 3 km route heading north, climbing 2%, over terrain that
     /// is a constant 80 m (the route file says 100 m at the start).
-    fn test_world() -> Arc<World> {
+    fn test_route() -> Route {
         let points = (0..=300)
             .map(|index| {
                 let distance = f64::from(index) * 10.0;
@@ -478,9 +623,47 @@ mod tests {
             points,
             elevation_from_terrain: false,
         };
-        let route = Route::from_raw(&raw, &NormalizeSettings::default()).expect("a rideable route");
+        Route::from_raw(&raw, &NormalizeSettings::default()).expect("a rideable route")
+    }
+
+    fn test_world() -> Arc<World> {
         let terrain: Arc<dyn ElevationSource> = Arc::new(|_: LatLon| Some(80.0));
-        Arc::new(World::new(&route, terrain, WorldSettings::default()))
+        Arc::new(World::new(
+            &test_route(),
+            terrain,
+            None,
+            WorldSettings::default(),
+        ))
+    }
+
+    /// The same route, in a forest that covers everything within a degree.
+    fn forest_world() -> Arc<World> {
+        let corner = |lat: f64, lon: f64| Coord::from_degrees(lat, lon);
+        let forest = Area {
+            kind: AreaKind::Forest,
+            id: 1,
+            outer: vec![vec![
+                corner(37.5, 139.5),
+                corner(37.5, 140.5),
+                corner(38.5, 140.5),
+                corner(38.5, 139.5),
+                corner(37.5, 139.5),
+            ]],
+            inner: Vec::new(),
+            building: None,
+        };
+        let map = MapData {
+            areas: vec![forest],
+            ..MapData::default()
+        };
+        let route = test_route();
+        let terrain: Arc<dyn ElevationSource> = Arc::new(|_: LatLon| Some(80.0));
+        Arc::new(World::new(
+            &route,
+            terrain,
+            Some(&map),
+            WorldSettings::default(),
+        ))
     }
 
     /// The world view without a window or a GPU: everything except the
@@ -609,6 +792,80 @@ mod tests {
             (in_range..=kept).contains(&now),
             "{now} chunks loaded, expected between {in_range} and {kept}"
         );
+    }
+
+    #[test]
+    fn trees_are_drawn_near_the_rider_and_thinned_with_distance() {
+        let world = forest_world();
+        let mut app = test_app(Arc::clone(&world), 1500.0);
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+
+        // One tree mesh per chunk within tree range.
+        let rider = world.pose_at(1500.0).position;
+        let in_range = world
+            .terrain_chunks_near(rider.east_m, rider.north_m, 1100.0)
+            .len();
+        let tree_chunks = count::<TreeChunk>(&mut app);
+        assert!(tree_chunks > 10, "{tree_chunks} tree chunks");
+        assert!(tree_chunks <= in_range);
+
+        // The level of detail falls with distance.
+        let loader = app.world().resource::<ChunkLoader>();
+        let level_at = |east: f64, north: f64| {
+            let id = world.terrain_chunk_at(rider.east_m + east, rider.north_m + north);
+            loader
+                .trees
+                .get(&id)
+                .and_then(|state| state.shown)
+                .map(|(level, _)| level)
+        };
+        assert_eq!(level_at(0.0, 0.0), Some(0));
+        assert_eq!(level_at(500.0, 0.0), Some(1));
+        assert_eq!(level_at(900.0, 0.0), Some(2));
+        assert_eq!(level_at(3000.0, 0.0), None);
+        // The attribution is on screen.
+        let mut texts = app.world_mut().query::<&Text>();
+        assert!(
+            texts
+                .iter(app.world())
+                .any(|text| text.0.contains("OpenStreetMap"))
+        );
+    }
+
+    #[test]
+    fn trees_come_closer_in_detail_as_the_rider_approaches() {
+        let world = forest_world();
+        let mut app = test_app(Arc::clone(&world), 0.0);
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+
+        // A chunk about 900 m up the road: far level at first.
+        let ahead = world.pose_at(900.0).position;
+        let id = world.terrain_chunk_at(ahead.east_m, ahead.north_m);
+        let level = |app: &App| {
+            app.world()
+                .resource::<ChunkLoader>()
+                .trees
+                .get(&id)
+                .and_then(|state| state.shown)
+                .map(|(level, _)| level)
+        };
+        assert_eq!(level(&app), Some(2));
+
+        app.world_mut().resource_mut::<RideView>().distance_m = 900.0;
+        run_until_ready(&mut app);
+        assert_eq!(level(&app), Some(0));
+    }
+
+    #[test]
+    fn tree_levels_follow_the_distances() {
+        assert_eq!(tree_level(0.0), Some(0));
+        assert_eq!(tree_level(250.0), Some(0));
+        assert_eq!(tree_level(251.0), Some(1));
+        assert_eq!(tree_level(600.0), Some(1));
+        assert_eq!(tree_level(1100.0), Some(2));
+        assert_eq!(tree_level(1101.0), None);
     }
 
     #[test]

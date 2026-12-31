@@ -4,8 +4,9 @@
 //! source into plain mesh data (positions, normals, colours, indices); the
 //! application converts that into whatever its renderer needs.
 //!
-//! So far the world is the road and the terrain around it. Buildings, trees
-//! and land use come with later milestones.
+//! So far the world is the road, the terrain around it coloured by what
+//! covers the ground (forest, farmland, water and so on), and the trees of
+//! the forests. Buildings come with a later milestone.
 //!
 //! # Coordinates
 //!
@@ -27,12 +28,16 @@
 //! is bent to meet the road: level with it next to the road, blending into
 //! the real terrain over a set distance.
 
+mod hash;
+mod landcover;
 mod mesh;
 mod road;
 mod road_index;
 mod terrain;
+mod vegetation;
 mod world;
 
+pub use landcover::Cover;
 pub use mesh::MeshData;
 pub use terrain::ChunkId;
 pub use world::{Pose, World, WorldPoint, WorldSettings};

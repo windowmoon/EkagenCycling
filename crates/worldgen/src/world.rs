@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use ekagen_geo::{LatLon, LocalPoint, LocalProjection};
+use ekagen_osm_extract::MapData;
 use ekagen_route::Route;
 use ekagen_terrain::ElevationSource;
 
+use crate::landcover::{Cover, CoverAt, Landcover};
 use crate::road_index::RoadIndex;
 
 /// The numbers that shape the world.
@@ -32,6 +34,16 @@ pub struct WorldSettings {
     pub terrain_chunk_cells: usize,
     /// The length of road in one road chunk, in metres.
     pub road_chunk_m: f64,
+    /// The seed of everything random about the world. The same inputs and
+    /// the same seed always give the same world (spec 5.6).
+    pub seed: u64,
+    /// The average distance between trees in a forest, in metres.
+    pub tree_spacing_m: f64,
+    /// The share of forest trees that are conifers, from 0 to 1. The rest
+    /// are broadleaved. This will come from the region profile (spec 5.7).
+    pub conifer_share: f64,
+    /// How close to the road's centre line trees may stand, in metres.
+    pub tree_clearance_m: f64,
 }
 
 impl Default for WorldSettings {
@@ -44,6 +56,10 @@ impl Default for WorldSettings {
             terrain_cell_m: 10.0,
             terrain_chunk_cells: 32,
             road_chunk_m: 500.0,
+            seed: 0,
+            tree_spacing_m: 7.0,
+            conifer_share: 0.5,
+            tree_clearance_m: 6.0,
         }
     }
 }
@@ -88,6 +104,8 @@ pub(crate) struct Ground {
     pub height_m: f64,
     /// 1 next to the road, falling to 0 where the terrain is untouched.
     pub road_influence: f64,
+    /// What covers the ground here.
+    pub cover: CoverAt,
 }
 
 /// The world along one route.
@@ -103,13 +121,16 @@ pub struct World {
     terrain_offset_m: f64,
     /// Whether the elevation source has data anywhere along the route.
     has_terrain: bool,
+    pub(crate) landcover: Landcover,
 }
 
 impl World {
-    /// Builds the world for `route` over the terrain given by `elevation`.
+    /// Builds the world for `route` over the terrain given by `elevation`,
+    /// covered as `map` says. Without map data the ground is plain.
     pub fn new(
         route: &Route,
         elevation: Arc<dyn ElevationSource>,
+        map: Option<&MapData>,
         settings: WorldSettings,
     ) -> Self {
         let spacing_m = route.sample_spacing_m();
@@ -144,7 +165,20 @@ impl World {
             elevation,
             terrain_offset_m,
             has_terrain,
+            landcover: map
+                .map(|map| Landcover::new(map, &projection))
+                .unwrap_or_default(),
         }
+    }
+
+    /// Whether the world has any map data about what covers the ground.
+    pub fn has_landcover(&self) -> bool {
+        !self.landcover.is_empty()
+    }
+
+    /// What covers the ground at a point in the plane.
+    pub fn cover_at(&self, east_m: f64, north_m: f64) -> Cover {
+        self.landcover.at(east_m, north_m).cover
     }
 
     /// The settings the world was built with.
@@ -238,6 +272,7 @@ impl World {
         let reach_m = level_m + settings.blend_m;
         let position = [east_m, north_m];
         let road = self.road.nearest_within(position, reach_m);
+        let cover = self.landcover.at(east_m, north_m);
 
         match (self.terrain_m(east_m, north_m), road) {
             (Some(terrain_m), Some(road)) => {
@@ -247,11 +282,13 @@ impl World {
                 Ground {
                     height_m: beside_road_m + (terrain_m - beside_road_m) * t,
                     road_influence: 1.0 - t,
+                    cover,
                 }
             }
             (Some(terrain_m), None) => Ground {
                 height_m: terrain_m,
                 road_influence: 0.0,
+                cover,
             },
             // No terrain data here: carry the road's height sideways
             // (spec 4.3).
@@ -261,6 +298,7 @@ impl World {
                     height_m: road.elevation_m - settings.road_clearance_m,
                     road_influence: 1.0
                         - smoothstep((road.distance_m - level_m) / settings.blend_m),
+                    cover,
                 }
             }
         }
@@ -325,7 +363,13 @@ pub(crate) mod test_support {
     }
 
     pub fn world(route: &Route, elevation: Arc<dyn ElevationSource>) -> World {
-        World::new(route, elevation, WorldSettings::default())
+        World::new(route, elevation, None, WorldSettings::default())
+    }
+
+    /// The projection a world built from `route` uses, for placing test
+    /// map data in metres.
+    pub fn projection_of(route: &Route) -> LocalProjection {
+        LocalProjection::new(route.at(route.length_m() / 2.0).position)
     }
 }
 

@@ -62,6 +62,23 @@ pub struct ElevationEntry {
     pub fetched_at_unix_s: u64,
 }
 
+/// The catalogue's record of one downloaded region file of map data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionEntry {
+    /// The file's name in the regions folder.
+    pub file: String,
+    /// The URL it was downloaded from.
+    pub source: String,
+    /// The date of the data, as the server reported it (its
+    /// `Last-Modified` header). World generation records this, to tell
+    /// when the map data a world was built from has been replaced.
+    pub data_date: Option<String>,
+    /// The size of the file, in bytes.
+    pub bytes: u64,
+    /// When it was fetched, in seconds since the Unix epoch (UTC).
+    pub fetched_at_unix_s: u64,
+}
+
 /// The catalogue.
 ///
 /// Entries are kept in sorted maps so that the file's contents do not
@@ -72,6 +89,10 @@ pub struct Manifest {
     /// Elevation tiles, keyed by tile name such as `N38E140`.
     #[serde(default)]
     elevation: BTreeMap<String, ElevationEntry>,
+    /// Region files of map data, keyed by region identifier such as
+    /// `tohoku`.
+    #[serde(default)]
+    regions: BTreeMap<String, RegionEntry>,
 }
 
 impl Default for Manifest {
@@ -79,6 +100,7 @@ impl Default for Manifest {
         Self {
             format_version: FORMAT_VERSION,
             elevation: BTreeMap::new(),
+            regions: BTreeMap::new(),
         }
     }
 }
@@ -136,6 +158,16 @@ impl Manifest {
     pub fn set_elevation(&mut self, tile: TileId, entry: ElevationEntry) {
         self.elevation.insert(tile.name(), entry);
     }
+
+    /// The record of a region file, if there is one.
+    pub fn region(&self, id: &str) -> Option<&RegionEntry> {
+        self.regions.get(id)
+    }
+
+    /// Records a region file, replacing any earlier record.
+    pub fn set_region(&mut self, id: &str, entry: RegionEntry) {
+        self.regions.insert(id.to_owned(), entry);
+    }
 }
 
 #[cfg(test)]
@@ -179,6 +211,32 @@ mod tests {
             loaded.elevation(tile(-60, -45)).map(|entry| entry.status),
             Some(ElevationStatus::NoData)
         );
+    }
+
+    #[test]
+    fn regions_round_trip_and_old_files_without_them_still_load() {
+        let mut manifest = Manifest::default();
+        manifest.set_region(
+            "us/california",
+            RegionEntry {
+                file: "us__california.osm.pbf".to_owned(),
+                source: "https://example.invalid/california-latest.osm.pbf".to_owned(),
+                data_date: Some("Thu, 31 Dec 2026 00:33:49 GMT".to_owned()),
+                bytes: 1_234_567,
+                fetched_at_unix_s: 1_798_675_200,
+            },
+        );
+
+        let loaded = Manifest::from_json(&manifest.to_json()).expect("valid");
+        assert_eq!(loaded, manifest);
+        assert_eq!(
+            loaded.region("us/california").map(|entry| entry.bytes),
+            Some(1_234_567)
+        );
+
+        // A catalogue written before regions existed.
+        let old = Manifest::from_json(r#"{"format_version": 1, "elevation": {}}"#).expect("valid");
+        assert_eq!(old.region("us/california"), None);
     }
 
     #[test]

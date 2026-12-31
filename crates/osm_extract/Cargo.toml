@@ -1,0 +1,19 @@
+[package]
+name = "ekagen_osm_extract"
+description = "Cuts the map data a route needs out of OpenStreetMap region files, for Ekagen Cycling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ekagen_geo = { workspace = true }
+osmpbf = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true
