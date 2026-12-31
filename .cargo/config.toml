@@ -1,0 +1,4 @@
+[env]
+# Bevy resolves `assets/` relative to the crate being run. Point it at the
+# workspace root so that `cargo run` finds the top-level `assets/` folder.
+BEVY_ASSET_ROOT = { value = "", relative = true }

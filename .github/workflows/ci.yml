@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with the package list in README.md.
+  LINUX_PACKAGES: >-
+    g++ pkg-config libx11-dev libasound2-dev libudev-dev libxkbcommon-x11-0
+    libwayland-dev libxkbcommon-dev libdbus-1-dev
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # The toolchain version comes from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: cargo fmt --all -- --check
+
+  deny:
+    name: Licenses and advisories
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Ubuntu, runner: ubuntu-26.04 }
+          - { name: Windows, runner: windows-2025 }
+          - { name: macOS, runner: macos-26 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dev
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+
+  # Builds the same archives a release would, so that every push can be tried
+  # on the test machines, which have no development tools (spec 13.1).
+  package:
+    name: Package
+    uses: ./.github/workflows/package.yml
+    with:
+      label-suffix: -dev.${{ github.sha }}

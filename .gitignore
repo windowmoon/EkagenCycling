@@ -1,0 +1,18 @@
+/target
+/dist
+*.log
+.DS_Store
+Thumbs.db
+
+# Large data must never be committed (spec 13.5): elevation tiles, OSM
+# extracts, and generated worlds live in the per-user data directory.
+*.hgt
+*.hgt.gz
+*.osm.pbf
+
+# Route files may contain personal locations (spec 13.7). Only synthetic
+# routes under a crate's tests/data directory may be committed.
+*.gpx
+*.tcx
+*.fit
+!crates/*/tests/data/**

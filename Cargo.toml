@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+authors = ["windowmoon"]
+repository = "https://github.com/windowmoon/EkagenCycling"
+publish = false
+
+[workspace.dependencies]
+# Bevy is pinned to an exact version on purpose (spec D-47). Do not bump it
+# without asking the maintainer: every 0.x release has breaking changes.
+#
+# Features are listed explicitly instead of using the `3d` / `ui` profiles,
+# because those pull in `bevy_gilrs` (gamepad) and audio, which this app does
+# not use. This is `default_platform` minus `bevy_gilrs` and `webgl2`, plus
+# the 3D and UI render collections.
+bevy = { version = "=0.20.1", default-features = false, features = [
+    "default_app",
+    "std",
+    "multi_threaded",
+    "bevy_winit",
+    "bevy_clipboard",
+    "default_font",
+    "custom_cursor",
+    "sysinfo_plugin",
+    "x11",
+    "wayland",
+    "3d_bevy_render",
+    "ui_api",
+    "ui_bevy_render",
+] }
+btleplug = "0.13.7"
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+
+ekagen_trainer = { path = "crates/trainer" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Bevy systems routinely take many parameters and use complex query types.
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+# Bevy is unusably slow without optimizations, so optimize dependencies even
+# in dev builds while keeping our own code quick to compile.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+# Keep symbol names so that panic backtraces in the log file stay readable on
+# the test machines, which have no debugger (spec 13.6).
+strip = "debuginfo"

@@ -1,0 +1,21 @@
+[package]
+name = "ekagen_app"
+description = "Ekagen Cycling: ride GPX/TCX routes through a procedurally generated 3D world"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ekagencycling"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { workspace = true }
+ekagen_trainer = { workspace = true }
+
+[lints]
+workspace = true

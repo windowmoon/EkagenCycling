@@ -1,0 +1,70 @@
+name: Package
+
+# Builds the distributable archive for each operating system and uploads it
+# as a workflow artifact. Called by the CI and release workflows.
+
+on:
+  workflow_call:
+    inputs:
+      label-suffix:
+        description: Appended to the version in archive names, e.g. "-dev.<sha>".
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with the package list in README.md.
+  LINUX_PACKAGES: >-
+    g++ pkg-config libx11-dev libasound2-dev libudev-dev libxkbcommon-x11-0
+    libwayland-dev libxkbcommon-dev libdbus-1-dev
+
+jobs:
+  package:
+    name: Package (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux, runner: ubuntu-26.04 }
+          - { platform: windows, runner: windows-2025 }
+          - { platform: macos, runner: macos-26 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - name: Build
+        run: cargo build --release --locked
+      - name: List dependency licenses
+        run: |
+          cargo install cargo-about --locked --features cli --version 0.9.3
+          cargo about generate --locked -c about.toml packaging/about.hbs \
+            -o target/THIRD-PARTY-LICENSES.html
+      - name: Assemble the archive
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          suffix="${{ inputs.label-suffix }}"
+          # Shorten a full commit hash in the suffix to 12 characters.
+          if [[ "$suffix" =~ ^(-dev\.)([0-9a-f]{40})$ ]]; then
+            suffix="${BASH_REMATCH[1]}${BASH_REMATCH[2]:0:12}"
+          fi
+          packaging/package.sh "${{ matrix.platform }}" "$version$suffix"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ekagencycling-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
