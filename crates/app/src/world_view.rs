@@ -55,7 +55,7 @@ const SLOW_FRAME_MIN_S: f64 = 0.025;
 /// nearest first. Level 0 draws every tree; see
 /// `ekagen_worldgen::vegetation::TREE_DENSITIES`. Beyond the last distance
 /// no trees are drawn.
-const TREE_LEVEL_DISTANCES_M: [f64; 3] = [250.0, 600.0, 1100.0];
+const TREE_LEVEL_DISTANCES_M: [f64; 4] = [250.0, 600.0, 1100.0, 2000.0];
 
 /// For how long after the world view did something a slow frame is put
 /// down to it, in seconds. What is put on screen in one frame reaches the
@@ -136,7 +136,7 @@ impl TreeModelRange {
 
 impl Default for TreeModelRange {
     fn default() -> Self {
-        Self { levels: 2 }
+        Self { levels: 3 }
     }
 }
 
@@ -621,7 +621,8 @@ fn request_chunks(
     };
     let as_models = |level: usize| level < model_levels;
     if world.has_landcover() {
-        let tree_range = TREE_LEVEL_DISTANCES_M[TREE_LEVEL_DISTANCES_M.len() - 1];
+        // No trees beyond the draw distance: they would be lost in the fog.
+        let tree_range = TREE_LEVEL_DISTANCES_M[TREE_LEVEL_DISTANCES_M.len() - 1].min(load_m);
         let keep: HashSet<ChunkId> = near(tree_range + chunk_size).into_iter().collect();
         loader.trees.retain(|id, state| {
             if keep.contains(id) {
@@ -639,6 +640,9 @@ fn request_chunks(
             let nearest_east = rider.east_m.clamp(west, west + chunk_size);
             let nearest_north = rider.north_m.clamp(south, south + chunk_size);
             let chunk_distance = (nearest_east - rider.east_m).hypot(nearest_north - rider.north_m);
+            if chunk_distance > tree_range {
+                continue;
+            }
             let Some(wanted) = tree_level(chunk_distance) else {
                 continue;
             };
@@ -1231,7 +1235,7 @@ mod tests {
         )));
         app.insert_resource(DrawDistance { metres: 1000.0 });
         run_until_ready(&mut app);
-        assert_eq!(app.world().resource::<TreeModelRange>().metres(), 600.0);
+        assert_eq!(app.world().resource::<TreeModelRange>().metres(), 1100.0);
 
         let rider = world.pose_at(1500.0).position;
         let is_mesh = |app: &App, east: f64| {
@@ -1243,13 +1247,12 @@ mod tests {
                 .unwrap();
             app.world().get::<Mesh3d>(entity).is_some()
         };
-        // By default the two nearest levels are models.
+        // By default the three nearest levels are models.
         assert!(!is_mesh(&app, 0.0));
         assert!(!is_mesh(&app, 500.0));
-        assert!(is_mesh(&app, 900.0));
-        let before = count::<ModelTree>(&mut app);
+        assert!(!is_mesh(&app, 900.0));
+        let all = count::<ModelTree>(&mut app);
 
-        // F7: models all the way.
         let press = |app: &mut App, key: KeyCode| {
             app.world_mut()
                 .resource_mut::<ButtonInput<KeyCode>>()
@@ -1259,17 +1262,27 @@ mod tests {
             keys.release(key);
             keys.clear();
         };
-        press(&mut app, KeyCode::F7);
-        run_until_ready(&mut app);
-        assert!(!is_mesh(&app, 900.0));
-        assert!(count::<ModelTree>(&mut app) > before);
-
         // F5: only the nearest.
         press(&mut app, KeyCode::F5);
         run_until_ready(&mut app);
         assert!(!is_mesh(&app, 0.0));
         assert!(is_mesh(&app, 500.0));
-        assert!(count::<ModelTree>(&mut app) < before);
+        let nearest = count::<ModelTree>(&mut app);
+        assert!(nearest < all);
+
+        // F6: the two nearest.
+        press(&mut app, KeyCode::F6);
+        run_until_ready(&mut app);
+        assert!(!is_mesh(&app, 500.0));
+        assert!(is_mesh(&app, 900.0));
+        let two = count::<ModelTree>(&mut app);
+        assert!(nearest < two && two < all);
+
+        // F7: back to all three.
+        press(&mut app, KeyCode::F7);
+        run_until_ready(&mut app);
+        assert!(!is_mesh(&app, 900.0));
+        assert_eq!(count::<ModelTree>(&mut app), all);
     }
 
     #[test]
@@ -1279,7 +1292,9 @@ mod tests {
         assert_eq!(tree_level(251.0), Some(1));
         assert_eq!(tree_level(600.0), Some(1));
         assert_eq!(tree_level(1100.0), Some(2));
-        assert_eq!(tree_level(1101.0), None);
+        assert_eq!(tree_level(1101.0), Some(3));
+        assert_eq!(tree_level(2000.0), Some(3));
+        assert_eq!(tree_level(2001.0), None);
     }
 
     #[test]

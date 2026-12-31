@@ -26,7 +26,7 @@ use crate::terrain::ChunkId;
 use crate::world::{World, WorldPoint};
 
 /// The share of trees drawn at each level of detail, nearest first.
-pub const TREE_DENSITIES: [f64; 3] = [1.0, 0.4, 0.15];
+pub const TREE_DENSITIES: [f64; 4] = [1.0, 0.4, 0.15, 0.08];
 
 /// Salts for the different uses of random numbers in this module.
 const SALT_KEEP: u64 = 10;
