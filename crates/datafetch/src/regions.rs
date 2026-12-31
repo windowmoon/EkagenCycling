@@ -295,7 +295,9 @@ pub fn fetch_region_index(
     let age = std::fs::metadata(cache_path)
         .and_then(|metadata| metadata.modified())
         .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
+        // A copy dated in the future (the clock was set back, or the file
+        // was written a moment after `now` was read) counts as fresh.
+        .map(|modified| now.duration_since(modified).unwrap_or(Duration::ZERO))
         .unwrap_or(Duration::MAX);
     if let Some(index) = &cached
         && age <= settings.region_index_max_age
@@ -529,6 +531,24 @@ mod tests {
         let second = fetch_region_index(&path, &server, &settings, now).expect("from the copy");
 
         assert_eq!(first, second);
+        assert_eq!(*server.requests.lock().expect("not poisoned"), 1);
+        let _ = std::fs::remove_dir_all(path.parent().expect("has a parent"));
+    }
+
+    #[test]
+    fn a_copy_dated_in_the_future_counts_as_fresh() {
+        let path = temp_file("future");
+        let server = IndexServer {
+            body: Some(INDEX_JSON),
+            requests: Mutex::new(0),
+        };
+        let settings = FetchSettings::default();
+        fetch_region_index(&path, &server, &settings, SystemTime::now()).expect("fetched");
+
+        // The clock now reads an hour earlier than when the copy was saved.
+        let earlier = SystemTime::now() - Duration::from_secs(3600);
+        fetch_region_index(&path, &server, &settings, earlier).expect("from the copy");
+
         assert_eq!(*server.requests.lock().expect("not poisoned"), 1);
         let _ = std::fs::remove_dir_all(path.parent().expect("has a parent"));
     }
