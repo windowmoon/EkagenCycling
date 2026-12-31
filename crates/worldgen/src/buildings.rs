@@ -78,10 +78,10 @@ impl Default for BuildingSettings {
     fn default() -> Self {
         Self {
             parts: Vec::new(),
-            rectangularity: 0.8,
-            min_scale: 0.6,
-            max_scale: 1.8,
-            max_stretch: 1.5,
+            rectangularity: 0.7,
+            min_scale: 0.5,
+            max_scale: 2.0,
+            max_stretch: 1.6,
             level_height_m: 3.0,
             road_margin_m: 1.0,
             min_area_m2: 12.0,
@@ -224,6 +224,34 @@ impl Buildings {
     }
 }
 
+/// Why an outline cannot be filled with a part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Misfit {
+    NotRectangular,
+    /// The part set has no part of the building's kind.
+    NoPartOfKind,
+    /// No part can be stretched to the outline within the limits.
+    WrongSize,
+}
+
+/// How the buildings of a world are made, in numbers of outlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BuildingStats {
+    pub outlines: usize,
+    /// Left out because they reach the road.
+    pub on_the_road: usize,
+    /// Filled with a part.
+    pub parts: usize,
+    /// Extruded because the outline is not close to a rectangle.
+    pub not_rectangular: usize,
+    /// Extruded because there is no part of the building's kind.
+    pub no_part_of_kind: usize,
+    /// Extruded because no part can be stretched to the outline.
+    pub wrong_size: usize,
+    /// Outlines (not on the road) whose kind the map data does not say.
+    pub kind_unknown: usize,
+}
+
 /// How one building is made.
 enum Plan {
     Part(BuildingPlacement),
@@ -332,6 +360,92 @@ impl World {
         }
     }
 
+    /// The parts an outline can be filled with: the index of each, with
+    /// the scale across its front and from front to back. Or why there
+    /// are none.
+    fn fitting_parts(
+        &self,
+        footprint: &Footprint,
+        class: BuildingClass,
+    ) -> Result<Vec<(usize, f64, f64)>, Misfit> {
+        let settings = &self.settings.buildings;
+        let bounds = footprint.bounds;
+        if footprint.area_m2 < settings.rectangularity * bounds.long_m * bounds.short_m {
+            return Err(Misfit::NotRectangular);
+        }
+        // A building whose kind the map data does not say may be filled
+        // with a part of another kind, if none of the guessed kind fits.
+        let mut classes = vec![class];
+        if footprint.class == BuildingClass::Unknown {
+            for other in [
+                BuildingClass::House,
+                BuildingClass::Shop,
+                BuildingClass::Apartments,
+                BuildingClass::Industrial,
+                BuildingClass::Office,
+            ] {
+                if other != class {
+                    classes.push(other);
+                }
+            }
+        }
+        let mut any_of_kind = false;
+        for class in classes {
+            let fitting: Vec<(usize, f64, f64)> = settings
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| part.class == class)
+                .filter_map(|(index, part)| {
+                    any_of_kind = true;
+                    let (scale_width, scale_depth) = if part.width_m >= part.depth_m {
+                        (bounds.long_m / part.width_m, bounds.short_m / part.depth_m)
+                    } else {
+                        (bounds.short_m / part.width_m, bounds.long_m / part.depth_m)
+                    };
+                    let in_range =
+                        |scale: f64| scale >= settings.min_scale && scale <= settings.max_scale;
+                    let stretch = (scale_width / scale_depth).max(scale_depth / scale_width);
+                    (in_range(scale_width)
+                        && in_range(scale_depth)
+                        && stretch <= settings.max_stretch)
+                        .then_some((index, scale_width, scale_depth))
+                })
+                .collect();
+            if !fitting.is_empty() {
+                return Ok(fitting);
+            }
+        }
+        Err(if any_of_kind {
+            Misfit::WrongSize
+        } else {
+            Misfit::NoPartOfKind
+        })
+    }
+
+    /// How the buildings of the whole world are made, for the log: it
+    /// shows whether the parts and the limits suit the map data.
+    pub fn building_stats(&self) -> BuildingStats {
+        let mut stats = BuildingStats::default();
+        for footprint in &self.buildings.footprints {
+            stats.outlines += 1;
+            if self.too_close_to_the_road(footprint) {
+                stats.on_the_road += 1;
+                continue;
+            }
+            match self.fitting_parts(footprint, self.class_of(footprint)) {
+                Ok(_) => stats.parts += 1,
+                Err(Misfit::NotRectangular) => stats.not_rectangular += 1,
+                Err(Misfit::NoPartOfKind) => stats.no_part_of_kind += 1,
+                Err(Misfit::WrongSize) => stats.wrong_size += 1,
+            }
+            if footprint.class == BuildingClass::Unknown {
+                stats.kind_unknown += 1;
+            }
+        }
+        stats
+    }
+
     fn plan(
         &self,
         footprint: &Footprint,
@@ -346,34 +460,7 @@ impl World {
             .levels
             .map(|levels| levels * settings.level_height_m));
 
-        let rectangular =
-            footprint.area_m2 >= settings.rectangularity * bounds.long_m * bounds.short_m;
-        // The parts of this kind that can be stretched to the outline,
-        // with the scale across the front and from front to back.
-        let fitting: Vec<(usize, f64, f64)> = if rectangular {
-            settings
-                .parts
-                .iter()
-                .enumerate()
-                .filter(|(_, part)| part.class == class)
-                .filter_map(|(index, part)| {
-                    let (scale_width, scale_depth) = if part.width_m >= part.depth_m {
-                        (bounds.long_m / part.width_m, bounds.short_m / part.depth_m)
-                    } else {
-                        (bounds.short_m / part.width_m, bounds.long_m / part.depth_m)
-                    };
-                    let in_range =
-                        |scale: f64| scale >= settings.min_scale && scale <= settings.max_scale;
-                    let stretch = (scale_width / scale_depth).max(scale_depth / scale_width);
-                    (in_range(scale_width)
-                        && in_range(scale_depth)
-                        && stretch <= settings.max_stretch)
-                        .then_some((index, scale_width, scale_depth))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let fitting = self.fitting_parts(footprint, class).unwrap_or_default();
 
         if fitting.is_empty() {
             let height_m = tagged_height_m.unwrap_or_else(|| {
@@ -1028,6 +1115,94 @@ mod tests {
             .collect();
         assert_eq!(classes[0], BuildingClass::House);
         assert_ne!(classes[1], BuildingClass::House);
+    }
+
+    #[test]
+    fn the_stats_say_why_buildings_are_extruded() {
+        let l_shape = vec![
+            [30.0, 300.0],
+            [50.0, 300.0],
+            [50.0, 304.0],
+            [34.0, 304.0],
+            [34.0, 320.0],
+            [30.0, 320.0],
+        ];
+        let world = world_with(
+            |projection| {
+                vec![
+                    building(
+                        projection,
+                        1,
+                        BuildingClass::House,
+                        &box_at([30.0, 100.0], 8.0, 11.0),
+                    ),
+                    building(projection, 2, BuildingClass::House, &l_shape),
+                    building(
+                        projection,
+                        3,
+                        BuildingClass::House,
+                        &box_at([100.0, 100.0], 60.0, 40.0),
+                    ),
+                    building(
+                        projection,
+                        4,
+                        BuildingClass::Office,
+                        &box_at([30.0, 200.0], 8.0, 11.0),
+                    ),
+                    building(
+                        projection,
+                        5,
+                        BuildingClass::House,
+                        &box_at([-10.0, 400.0], 20.0, 10.0),
+                    ),
+                    // Of unknown kind: taken for a house, which fits.
+                    building(
+                        projection,
+                        6,
+                        BuildingClass::Unknown,
+                        &box_at([30.0, 500.0], 9.0, 12.0),
+                    ),
+                ]
+            },
+            settings_with(vec![HOUSE]),
+        );
+        assert_eq!(
+            world.building_stats(),
+            BuildingStats {
+                outlines: 6,
+                on_the_road: 1,
+                parts: 2,
+                not_rectangular: 1,
+                no_part_of_kind: 1,
+                wrong_size: 1,
+                kind_unknown: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_building_of_unknown_kind_takes_a_part_of_another_kind() {
+        // A large hall of unknown kind is guessed not to be a house, but
+        // the only part that fits it is one.
+        let hall = BuildingPart {
+            width_m: 30.0,
+            depth_m: 20.0,
+            ..HOUSE
+        };
+        let world = world_with(
+            |projection| {
+                vec![building(
+                    projection,
+                    1,
+                    BuildingClass::Unknown,
+                    &box_at([30.0, 100.0], 22.0, 30.0),
+                )]
+            },
+            settings_with(vec![hall]),
+        );
+        let footprint = &world.buildings.footprints[0];
+        assert_ne!(world.class_of(footprint), BuildingClass::House);
+        assert_eq!(chunk_of(&world, 40.0, 110.0).placements.len(), 1);
     }
 
     #[test]

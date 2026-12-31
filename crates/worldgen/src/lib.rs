@@ -40,7 +40,9 @@ mod terrain;
 mod vegetation;
 mod world;
 
-pub use buildings::{BuildingChunk, BuildingPart, BuildingPlacement, BuildingSettings};
+pub use buildings::{
+    BuildingChunk, BuildingPart, BuildingPlacement, BuildingSettings, BuildingStats,
+};
 pub use landcover::Cover;
 pub use mesh::MeshData;
 pub use terrain::ChunkId;

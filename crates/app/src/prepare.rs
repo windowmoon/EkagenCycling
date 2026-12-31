@@ -217,6 +217,21 @@ fn prepare(path: &Path, context: &Context<'_>) -> Result<Prepared, String> {
         ..WorldSettings::default()
     };
     let world = World::new(&route, elevation, map.as_ref(), settings);
+    if world.has_buildings() {
+        // Whether the parts and the limits suit this map data.
+        let stats = world.building_stats();
+        bevy::log::info!(
+            "buildings: {} outlines ({} of unknown kind); {} as parts; extruded: {} not rectangular, \
+             {} of the wrong size, {} of a kind without parts; {} left out on the road",
+            stats.outlines,
+            stats.kind_unknown,
+            stats.parts,
+            stats.not_rectangular,
+            stats.wrong_size,
+            stats.no_part_of_kind,
+            stats.on_the_road
+        );
+    }
     if !world.has_terrain() {
         notices.push(
             "No terrain data is available here. The ground is shaped from the road alone."

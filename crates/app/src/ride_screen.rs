@@ -29,7 +29,11 @@ impl Plugin for RideScreenPlugin {
     fn build(&self, app: &mut App) {
         let state = start(&self.options);
         if let RideState::Idle(message) = &state {
-            info!("no ride: {message}");
+            if self.options.startup_error.is_some() {
+                error!("no ride: {message}");
+            } else {
+                info!("no ride: {message}");
+            }
         }
         app.insert_resource(state)
             .insert_resource(StartOptions {
@@ -112,6 +116,12 @@ impl ActiveRide {
 
 /// Works out what to do from the command-line options.
 fn start(options: &Options) -> RideState {
+    if let Some(error) = &options.startup_error {
+        return RideState::Idle(format!(
+            "The command line was not understood: {error}\n\n{}",
+            crate::cli::USAGE
+        ));
+    }
     let Some(path) = &options.route else {
         return RideState::Idle(
             "No route. Start with a GPX or TCX file: ekagencycling --playback 30 <ROUTE>"
@@ -622,6 +632,18 @@ mod tests {
     fn nothing_to_ride_without_a_route_or_without_a_mode() {
         let no_route = start(&Options::default());
         assert!(matches!(no_route, RideState::Idle(message) if message.contains("No route")));
+
+        let mistake = start(&Options {
+            route: Some("ride.gpx".into()),
+            mode: Some(Mode::Playback { speed_kmh: 30.0 }),
+            startup_error: Some("unknown option: --fast".to_owned()),
+            ..Options::default()
+        });
+        assert!(matches!(
+            mistake,
+            RideState::Idle(message)
+                if message.contains("unknown option: --fast") && message.contains("Usage:")
+        ));
 
         let no_mode = start(&Options {
             route: Some("ride.gpx".into()),

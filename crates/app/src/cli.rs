@@ -76,6 +76,9 @@ pub struct Options {
     pub screenshot: Option<PathBuf>,
     /// How long to wait before taking that picture, in seconds.
     pub screenshot_after_s: Option<f64>,
+    /// What was wrong with the command line, if anything. The application
+    /// then starts without a ride and shows this.
+    pub startup_error: Option<String>,
 }
 
 /// Parses the arguments that follow the program name.

@@ -39,7 +39,14 @@ fn main() {
         }
         Err(message) => {
             eprintln!("error: {message}\n\n{}", cli::USAGE);
-            std::process::exit(2);
+            // A released Windows build has no console, and neither has an
+            // application started from a file manager: nobody would see
+            // the message, only that nothing happens. So the application
+            // starts anyway, and shows and logs what was wrong.
+            cli::Options {
+                startup_error: Some(message),
+                ..Default::default()
+            }
         }
     };
 
