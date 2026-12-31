@@ -334,10 +334,9 @@ mod tests {
     fn rejects_contents_that_do_not_fit_together() {
         let cases = [
             ("id: \"house-b\"", "id: \"house-a\""),
-            (
-                "source: \"own\",\n            width_m",
-                "source: \"elsewhere\",\n            width_m",
-            ),
+            // No line breaks in these: the sample may be checked out with
+            // either kind of line ending.
+            ("source: \"own\"", "source: \"elsewhere\""),
             ("author: \"Nobody\"", "author: \" \""),
             ("height_m: 12.0", "height_m: 0.0"),
             ("scale: 6.0", "scale: -1.0"),
