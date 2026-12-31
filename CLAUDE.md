@@ -32,12 +32,12 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - `app`: Bevy アプリ本体(実行ファイル `ekagencycling`)。`prepare`(ルートの準備を別スレッドで行う)、`ride_screen`(走行の進行と文字の表示)、`world_view`(3D の描画)。
 
 - 仕様書 3.3節のほかのクレート(`datatool`、`ridelog`)は、まだ作っていない。
-- 実機での確認状況は、仕様書 12章にある。M3 の描画は Windows(Intel Iris Xe)で確認済み。M4 前半は Windows で動作を確認済み(取得の確認、樹木の表示)。樹木が増える場面と視界が大きく動く場面でフレームレートが下がる。
+- 実機での確認状況は、仕様書 12章にある。M3 の描画は Windows(Intel Iris Xe)で確認済み。M4 前半は Windows で動作を確認済み(取得の確認、樹木の表示)。木の多い区間で、描画距離 3,500 m のとき 60 fps を下回る(Iris Xe)。曲がり角で一瞬落ちる現象があり、原因は未特定(遅いフレームはログに「slow frame」として残る)。樹木の形は仮のもので、開発者の評価は「粗すぎる」。M5 で CC0 素材に差し替える。
 - `osm_extract` の試験用の .osm.pbf は、`crates/osm_extract/tests/data/make_fixture.py` が生成する人工のデータ。OSM の実データはリポジトリに入れない。
 - `MapData` の型や抽出の内容を変えたら、`osm_extract::FORMAT_VERSION` を上げる(保存済みのファイルが切り出し直される)。`worldgen::hash` の計算は変えない(同じ種から同じ世界にならなくなる)。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない。
 
-- `ekagencycling.md`: 仕様書(版0.34)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.35)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 

@@ -19,7 +19,7 @@
 //! Trees are drawn close to the rider only, and thinned out with distance
 //! (spec 5.5). Beyond that a forest is just dark ground.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +41,18 @@ const LOOK_AHEAD_M: f64 = 20.0;
 const SKY: Color = Color::srgb(0.58, 0.74, 0.90);
 /// How many chunks may be waiting to be built at once.
 const MAX_PENDING_CHUNKS: usize = 24;
+/// How many finished chunks are put on screen in one frame. Each one sends
+/// a mesh to the graphics card, which takes time; several in the same
+/// frame make the picture stutter. The rest wait for the next frames.
+const MAX_SHOWN_PER_FRAME: usize = 2;
+/// How far beyond the draw distance terrain is prepared, in metres. Chunks
+/// are built and put on screen while still hidden in the haze, so that the
+/// work is done, a little at a time, before they can be seen.
+const PRELOAD_MARGIN_M: f64 = 320.0;
+/// A frame counts as slow, and is noted in the log, if it takes this many
+/// times as long as recent frames and at least `SLOW_FRAME_MIN_S`.
+const SLOW_FRAME_FACTOR: f64 = 2.5;
+const SLOW_FRAME_MIN_S: f64 = 0.025;
 /// How far away trees are drawn at each level of detail, in metres,
 /// nearest first. Level 0 draws every tree; see
 /// `ekagen_worldgen::vegetation::TREE_DENSITIES`. Beyond the last distance
@@ -53,6 +65,7 @@ impl Plugin for WorldViewPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ClearColor(SKY))
             .init_resource::<DrawDistance>()
+            .init_resource::<FrameWork>()
             .add_systems(Startup, spawn_camera_and_light)
             .add_systems(
                 Update,
@@ -62,6 +75,7 @@ impl Plugin for WorldViewPlugin {
                     request_chunks,
                     receive_chunks,
                     place_everything,
+                    note_slow_frames,
                 )
                     .chain()
                     .after(RideSystems),
@@ -133,6 +147,8 @@ struct ChunkLoader {
     trees: HashMap<ChunkId, TreeState>,
     jobs: Sender<Job>,
     results: Mutex<Receiver<Built>>,
+    /// Chunks that are built but not yet on screen.
+    backlog: VecDeque<Built>,
     material: Handle<StandardMaterial>,
 }
 
@@ -165,6 +181,20 @@ impl ChunkLoader {
             .count();
         terrain + trees
     }
+}
+
+/// What the world view did this frame, and how long recent frames took.
+/// Used to say in the log what was going on when a frame was slow.
+#[derive(Resource, Default)]
+struct FrameWork {
+    /// Chunks put on screen this frame.
+    shown: usize,
+    /// Chunks taken off screen this frame.
+    removed: usize,
+    /// A running average of the frame time, in seconds.
+    average_s: f64,
+    /// When a slow frame was last noted, in seconds since the start.
+    last_noted_s: f64,
 }
 
 /// Whether the world on screen is complete: every chunk in range is built.
@@ -352,6 +382,7 @@ fn start_world(
         trees: HashMap::new(),
         jobs,
         results: Mutex::new(results),
+        backlog: VecDeque::new(),
         material,
     });
 }
@@ -390,6 +421,7 @@ fn request_chunks(
     loader: Option<ResMut<ChunkLoader>>,
     distance: Res<DrawDistance>,
     mut ready: ResMut<WorldReady>,
+    mut work: ResMut<FrameWork>,
 ) {
     let (Some(view), Some(mut loader)) = (view, loader) else {
         return;
@@ -403,13 +435,15 @@ fn request_chunks(
     // --- Terrain ---
     // Remove chunks well outside the range. The extra margin stops chunks
     // at the edge from being built and removed over and over.
-    let keep: HashSet<ChunkId> = near(distance.metres + chunk_size).into_iter().collect();
+    let load_m = distance.metres + PRELOAD_MARGIN_M;
+    let keep: HashSet<ChunkId> = near(load_m + chunk_size).into_iter().collect();
     loader.terrain.retain(|id, state| {
         if keep.contains(id) {
             return true;
         }
         if let TerrainState::Loaded(entity) = state {
             commands.entity(*entity).despawn();
+            work.removed += 1;
         }
         // A pending chunk that is no longer wanted is dropped when it
         // arrives.
@@ -419,7 +453,7 @@ fn request_chunks(
     // so that the queue can follow the rider.
     let mut pending = loader.pending();
     let mut missing = 0;
-    for id in near(distance.metres) {
+    for id in near(load_m) {
         if loader.terrain.contains_key(&id) {
             continue;
         }
@@ -440,6 +474,7 @@ fn request_chunks(
             }
             if let Some((_, Some(entity))) = state.shown {
                 commands.entity(entity).despawn();
+                work.removed += 1;
             }
             false
         });
@@ -476,24 +511,29 @@ fn request_chunks(
     ready.0 = missing == 0 && pending == 0;
 }
 
-/// Puts finished chunks on screen.
+/// Puts finished chunks on screen, a few per frame.
 fn receive_chunks(
     mut commands: Commands,
     loader: Option<ResMut<ChunkLoader>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut work: ResMut<FrameWork>,
 ) {
     let Some(mut loader) = loader else {
         return;
     };
     let loader = &mut *loader;
-    let built: Vec<Built> = {
+    {
         let results = loader
             .results
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        results.try_iter().collect()
-    };
-    for Built { job, mesh } in built {
+        loader.backlog.extend(results.try_iter());
+    }
+    let mut shown = 0;
+    while shown < MAX_SHOWN_PER_FRAME {
+        let Some(Built { job, mesh }) = loader.backlog.pop_front() else {
+            break;
+        };
         match job {
             Job::Terrain(id) => {
                 // Only chunks that are still wanted.
@@ -513,6 +553,7 @@ fn receive_chunks(
                     ))
                     .id();
                 loader.terrain.insert(id, TerrainState::Loaded(entity));
+                shown += 1;
             }
             Job::Trees(id, level) => {
                 let Some(state) = loader.trees.get_mut(&id) else {
@@ -538,9 +579,11 @@ fn receive_chunks(
                         .id()
                 });
                 state.shown = Some((level, entity));
+                shown += 1;
             }
         }
     }
+    work.shown += shown;
 }
 
 /// Points the camera along the road and places every piece of the world
@@ -591,6 +634,48 @@ fn place_everything(
         };
         sea.translation = Vec3::from_array(level.relative_to(eye));
     }
+}
+
+/// Notes in the log when a frame took much longer than the ones before
+/// it, with what the world view was doing at the time. This is how to tell,
+/// on a machine without development tools, whether stutter comes from
+/// loading chunks or from something else (spec 13.6).
+fn note_slow_frames(
+    time: Res<Time<Real>>,
+    loader: Option<Res<ChunkLoader>>,
+    mut work: ResMut<FrameWork>,
+) {
+    let frame_s = time.delta_secs_f64();
+    let now_s = time.elapsed_secs_f64();
+    let (shown, removed) = (work.shown, work.removed);
+    work.shown = 0;
+    work.removed = 0;
+    if frame_s <= 0.0 {
+        return;
+    }
+    let slow = work.average_s > 0.0
+        && frame_s > work.average_s * SLOW_FRAME_FACTOR
+        && frame_s > SLOW_FRAME_MIN_S;
+    // At most one note a second, and none during the first seconds, when
+    // everything is loading at once.
+    if slow && now_s > 10.0 && now_s - work.last_noted_s >= 1.0 {
+        work.last_noted_s = now_s;
+        let waiting = loader.as_ref().map_or(0, |loader| loader.backlog.len());
+        let building = loader.as_ref().map_or(0, |loader| loader.pending());
+        info!(
+            "slow frame: {:.0} ms (recent frames: {:.0} ms); chunks shown {shown}, removed {removed}, \
+             built and waiting {waiting}, being built {building}",
+            frame_s * 1000.0,
+            work.average_s * 1000.0
+        );
+    }
+    // Follow the frame time slowly, so that one slow frame hardly moves
+    // the average.
+    work.average_s = if work.average_s > 0.0 {
+        work.average_s * 0.95 + frame_s * 0.05
+    } else {
+        frame_s
+    };
 }
 
 #[cfg(test)]
@@ -711,8 +796,9 @@ mod tests {
         run_until_ready(&mut app);
 
         let rider = world.pose_at(1500.0).position;
+        // Everything within the draw distance and the margin beyond it.
         let expected = world
-            .terrain_chunks_near(rider.east_m, rider.north_m, 1000.0)
+            .terrain_chunks_near(rider.east_m, rider.north_m, 1000.0 + PRELOAD_MARGIN_M)
             .len();
         assert!(expected > 20, "only {expected} chunks in range");
         assert_eq!(count::<TerrainChunk>(&mut app), expected);
@@ -781,10 +867,14 @@ mod tests {
 
         let rider = world.pose_at(3000.0).position;
         let in_range = world
-            .terrain_chunks_near(rider.east_m, rider.north_m, 600.0)
+            .terrain_chunks_near(rider.east_m, rider.north_m, 600.0 + PRELOAD_MARGIN_M)
             .len();
         let kept = world
-            .terrain_chunks_near(rider.east_m, rider.north_m, 600.0 + 320.0)
+            .terrain_chunks_near(
+                rider.east_m,
+                rider.north_m,
+                600.0 + PRELOAD_MARGIN_M + 320.0,
+            )
             .len();
         let now = count::<TerrainChunk>(&mut app);
         assert!(at_start > 0);
@@ -856,6 +946,31 @@ mod tests {
         app.world_mut().resource_mut::<RideView>().distance_m = 900.0;
         run_until_ready(&mut app);
         assert_eq!(level(&app), Some(0));
+    }
+
+    #[test]
+    fn only_a_few_chunks_are_put_on_screen_per_frame() {
+        let world = test_world();
+        let mut app = test_app(world, 1500.0);
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+
+        // Let the background threads get well ahead, then count how many
+        // chunks each frame adds.
+        app.update();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut previous = count::<TerrainChunk>(&mut app);
+        let mut largest_step = 0;
+        for _ in 0..10 {
+            app.update();
+            let now = count::<TerrainChunk>(&mut app);
+            largest_step = largest_step.max(now - previous);
+            previous = now;
+        }
+        assert!(previous > 0, "nothing was put on screen");
+        assert!(
+            largest_step <= MAX_SHOWN_PER_FRAME,
+            "{largest_step} chunks appeared in one frame"
+        );
     }
 
     #[test]
