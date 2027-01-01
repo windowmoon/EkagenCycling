@@ -18,6 +18,7 @@ use ekagen_osm_extract::{LineKind, MapData};
 use crate::hash::{hash, unit};
 use crate::mesh::MeshData;
 use crate::props::{PropKind, PropPlacement};
+use crate::road_index::RoadIndex;
 use crate::terrain::ChunkId;
 use crate::world::{World, WorldPoint};
 
@@ -28,6 +29,7 @@ const SALT_FACING: u64 = 62;
 const SALT_MAKEUP: u64 = 63;
 const SALT_LENGTH: u64 = 64;
 const SALT_MODEL: u64 = 65;
+const SALT_SIDE: u64 = 66;
 
 /// The spacing of the points the track is built from, in metres.
 const STEP_M: f64 = 8.0;
@@ -50,6 +52,20 @@ const RAIL: [f32; 4] = [0.10, 0.09, 0.09, 1.0];
 const CAR_PITCH_M: f64 = 10.4;
 /// The chance that a line long enough has a train standing on it.
 const TRAIN_CHANCE: f64 = 0.15;
+/// The same for a line that comes near the road, where the rider can see
+/// it: a route that only crosses railways would otherwise hardly ever
+/// show a train. Such a train waits near the road.
+const TRAIN_CHANCE_NEAR_ROAD: f64 = 0.7;
+/// How near the road a line must come for that, in metres.
+const NEAR_ROAD_M: f64 = 400.0;
+/// How far a train near the road stands from the point of the line
+/// nearest the road, at least and at most, in metres.
+const WAITING_GAP_M: (f64, f64) = (15.0, 60.0);
+/// No car stands closer to the road's centre line than this, in metres.
+const ROAD_CLEARANCE_M: f64 = 12.0;
+/// A line within this distance of the road is taken to cross it, for the
+/// list of crossings in the log, in metres.
+const CROSSING_M: f64 = 30.0;
 
 /// One railway line in the world plane.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,10 +95,20 @@ pub(crate) struct Rails {
     /// index of the piece's first point.
     track_by_chunk: BTreeMap<ChunkId, Vec<(u32, u32)>>,
     cars_by_chunk: BTreeMap<ChunkId, Vec<Car>>,
+    /// Where along the road a railway crosses it or comes right up to it,
+    /// in metres from the start, in order and at least 500 m apart.
+    crossings_m: Vec<f64>,
 }
 
 impl Rails {
-    pub fn new(map: &MapData, projection: &LocalProjection, chunk_size_m: f64, seed: u64) -> Self {
+    pub fn new(
+        map: &MapData,
+        projection: &LocalProjection,
+        chunk_size_m: f64,
+        seed: u64,
+        road: &RoadIndex,
+        road_spacing_m: f64,
+    ) -> Self {
         let chunk_of = |point: [f64; 2]| ChunkId {
             x: (point[0] / chunk_size_m).floor() as i32,
             y: (point[1] / chunk_size_m).floor() as i32,
@@ -114,7 +140,29 @@ impl Rails {
                     .or_default()
                     .push((index, piece as u32));
             }
-            for car in train_on(line.id, index, &points, seed) {
+            // The point of the line nearest the road, if it comes near.
+            let nearest = points
+                .iter()
+                .enumerate()
+                .filter_map(|(point, position)| {
+                    let (sample, distance_m) =
+                        road.nearest_sample_within(*position, NEAR_ROAD_M)?;
+                    Some((distance_m, point, sample))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            if let Some((distance_m, _, sample)) = nearest
+                && distance_m <= CROSSING_M
+            {
+                rails.crossings_m.push(sample as f64 * road_spacing_m);
+            }
+            let near_road = nearest.map(|(_, point, _)| point);
+            for car in train_on(line.id, index, &points, seed, near_road) {
+                if road
+                    .nearest_within(car.position, ROAD_CLEARANCE_M)
+                    .is_some()
+                {
+                    continue;
+                }
                 rails
                     .cars_by_chunk
                     .entry(chunk_of(car.position))
@@ -127,6 +175,17 @@ impl Rails {
                 bridge: line.bridge,
             });
         }
+        // Double track and the pieces of a line meet the road at the same
+        // place: keep one of each cluster.
+        rails.crossings_m.sort_by(f64::total_cmp);
+        let mut last = f64::NEG_INFINITY;
+        rails.crossings_m.retain(|&crossing| {
+            let keep = crossing - last >= 500.0;
+            if keep {
+                last = crossing;
+            }
+            keep
+        });
         rails
     }
 
@@ -158,9 +217,23 @@ fn resample(corners: &[[f64; 2]]) -> Vec<[f64; 2]> {
 }
 
 /// The cars of the train standing on a line, if it has one.
-fn train_on(id: i64, line: u32, points: &[[f64; 2]], seed: u64) -> Vec<Car> {
+///
+/// `near_road` is the index of the point of the line nearest the road, if
+/// the line comes near it.
+fn train_on(
+    id: i64,
+    line: u32,
+    points: &[[f64; 2]],
+    seed: u64,
+    near_road: Option<usize>,
+) -> Vec<Car> {
     let random = |salt: u64| unit(hash(seed, id, 0, salt));
-    if random(SALT_TRAIN) >= TRAIN_CHANCE {
+    let chance = if near_road.is_some() {
+        TRAIN_CHANCE_NEAR_ROAD
+    } else {
+        TRAIN_CHANCE
+    };
+    if random(SALT_TRAIN) >= chance {
         return Vec::new();
     }
     // Distances along the line.
@@ -186,8 +259,32 @@ fn train_on(id: i64, line: u32, points: &[[f64; 2]], seed: u64) -> Vec<Car> {
     }
     let count = wanted.min(room as usize);
     let train_length = count as f64 * CAR_PITCH_M;
-    let start = CAR_PITCH_M / 2.0 + random(SALT_WHERE) * (length - train_length - CAR_PITCH_M);
+    let (first_start, last_start) = (CAR_PITCH_M / 2.0, length - train_length - CAR_PITCH_M / 2.0);
     let reversed = random(SALT_FACING) < 0.5;
+    let start = match near_road {
+        // Anywhere on the line.
+        None => first_start + random(SALT_WHERE) * (last_start - first_start),
+        // Waiting a little way from the road, on one side of it or the
+        // other, as far as the line allows.
+        Some(point) => {
+            let gap = WAITING_GAP_M.0 + random(SALT_WHERE) * (WAITING_GAP_M.1 - WAITING_GAP_M.0);
+            let before = along[point] - gap - train_length;
+            let after = along[point] + gap;
+            let (preferred, other) = if random(SALT_SIDE) < 0.5 {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            let fits = |start: f64| start >= first_start && start <= last_start;
+            if fits(preferred) {
+                preferred
+            } else if fits(other) {
+                other
+            } else {
+                preferred.clamp(first_start, last_start.max(first_start))
+            }
+        }
+    };
     let set_model = (hash(seed, id, 0, SALT_MODEL) >> 32) as u32;
 
     (0..count)
@@ -361,6 +458,13 @@ impl World {
     pub fn rail_stats(&self) -> (usize, usize) {
         let cars = self.rails.cars_by_chunk.values().map(Vec::len).sum();
         (self.rails.lines.len(), cars)
+    }
+
+    /// Where along the road a railway crosses it or comes right up to it,
+    /// in metres from the start. For the log: it tells where to go to see
+    /// a train.
+    pub fn rail_crossings_m(&self) -> &[f64] {
+        &self.rails.crossings_m
     }
 
     /// The identifiers of the lines, for tests.
@@ -550,7 +654,8 @@ mod tests {
 
     #[test]
     fn some_lines_have_trains_standing_on_them() {
-        // Two hundred parallel lines, 400 m long.
+        // Two hundred parallel lines, 400 m long, too far from the road to
+        // count as near it.
         let lines = |projection: &LocalProjection| {
             (0..200)
                 .map(|index| {
@@ -558,7 +663,7 @@ mod tests {
                     line(
                         projection,
                         i64::from(index) + 1,
-                        &[[200.0, north], [600.0, north]],
+                        &[[500.0, north], [900.0, north]],
                     )
                 })
                 .collect::<Vec<_>>()
@@ -583,8 +688,8 @@ mod tests {
             let mut east: Vec<f64> = train.iter().map(|car| car.1[0]).collect();
             east.sort_by(f64::total_cmp);
             // On the line, clear of its ends, evenly coupled.
-            assert!(east[0] >= 200.0 + CAR_PITCH_M - 0.01);
-            assert!(east[east.len() - 1] <= 600.0 - CAR_PITCH_M + 0.01);
+            assert!(east[0] >= 500.0 + CAR_PITCH_M / 2.0 - 0.01);
+            assert!(east[east.len() - 1] <= 900.0 - CAR_PITCH_M / 2.0 + 0.01);
             for pair in east.windows(2) {
                 assert!((pair[1] - pair[0] - CAR_PITCH_M).abs() < 0.01);
             }
@@ -624,6 +729,77 @@ mod tests {
         // The same seed gives the same trains; another seed gives others.
         assert_eq!(everything(&world_with(lines, 1)).1, cars);
         assert_ne!(everything(&world_with(lines, 2)).1, cars);
+    }
+
+    #[test]
+    fn trains_wait_near_where_the_line_meets_the_road() {
+        // Two hundred lines across the road (which runs north along
+        // east = 0), each 600 m long.
+        let lines = |projection: &LocalProjection| {
+            (0..200)
+                .map(|index| {
+                    let north = -900.0 + 9.0 * f64::from(index);
+                    line(
+                        projection,
+                        i64::from(index) + 1,
+                        &[[-300.0, north], [300.0, north]],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let world = world_with(lines, 1);
+        let (_, cars) = everything(&world);
+        let mut trains: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+        for car in &cars {
+            trains
+                .entry((car.1[1] * 10.0).round() as i64)
+                .or_default()
+                .push(car.1[0]);
+        }
+        // Most lines that meet the road have a train.
+        assert!(
+            (110..175).contains(&trains.len()),
+            "{} trains",
+            trains.len()
+        );
+        let (mut west, mut east) = (0, 0);
+        for train in trains.values() {
+            // On one side of the road, close to it but clear of it.
+            let nearest = train
+                .iter()
+                .map(|east_m| east_m.abs())
+                .fold(f64::MAX, f64::min);
+            assert!(
+                nearest >= ROAD_CLEARANCE_M,
+                "a car {nearest} m from the road"
+            );
+            assert!(
+                nearest <= WAITING_GAP_M.1 + CAR_PITCH_M,
+                "a train {nearest} m away"
+            );
+            assert!(
+                train
+                    .iter()
+                    .all(|east_m| east_m.signum() == train[0].signum())
+            );
+            if train[0] < 0.0 {
+                west += 1;
+            } else {
+                east += 1;
+            }
+        }
+        assert!(west > 20 && east > 20, "{west} west, {east} east");
+
+        // The lines all meet the road within 1.8 km of it: the crossings
+        // are listed once per 500 m or so.
+        let crossings = world.rail_crossings_m();
+        assert!((3..=5).contains(&crossings.len()), "{crossings:?}");
+        assert!(crossings.windows(2).all(|pair| pair[1] - pair[0] >= 500.0));
+        assert!(
+            crossings
+                .iter()
+                .all(|crossing| (0.0..=2000.0).contains(crossing))
+        );
     }
 
     #[test]

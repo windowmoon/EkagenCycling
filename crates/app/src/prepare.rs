@@ -219,7 +219,20 @@ fn prepare(path: &Path, context: &Context<'_>) -> Result<Prepared, String> {
     let world = World::new(&route, elevation, map.as_ref(), settings);
     if world.has_rails() {
         let (lines, cars) = world.rail_stats();
-        bevy::log::info!("railways: {lines} lines, {cars} train cars standing on them");
+        let crossings: Vec<String> = world
+            .rail_crossings_m()
+            .iter()
+            .map(|metres| format!("{:.1}", metres / 1000.0))
+            .collect();
+        bevy::log::info!(
+            "railways: {lines} lines, {cars} train cars standing on them; the route meets a railway \
+             at km: {}",
+            if crossings.is_empty() {
+                "nowhere".to_owned()
+            } else {
+                crossings.join(", ")
+            }
+        );
     }
     if world.has_buildings() {
         // Whether the parts and the limits suit this map data.

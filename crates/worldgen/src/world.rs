@@ -172,8 +172,18 @@ impl World {
             .map(|map| Buildings::new(map, &projection, chunk_size_m, &settings.buildings))
             .unwrap_or_default();
 
+        let road = RoadIndex::new(points, elevations_m);
         let rails = map
-            .map(|map| Rails::new(map, &projection, chunk_size_m, settings.seed))
+            .map(|map| {
+                Rails::new(
+                    map,
+                    &projection,
+                    chunk_size_m,
+                    settings.seed,
+                    &road,
+                    spacing_m,
+                )
+            })
             .unwrap_or_default();
 
         Self {
@@ -181,7 +191,7 @@ impl World {
             buildings,
             settings,
             projection,
-            road: RoadIndex::new(points, elevations_m),
+            road,
             spacing_m,
             elevation,
             terrain_offset_m,

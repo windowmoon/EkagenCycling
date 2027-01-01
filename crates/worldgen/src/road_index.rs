@@ -80,6 +80,38 @@ impl RoadIndex {
         (nearest.distance_m <= max_distance_m).then_some(nearest)
     }
 
+    /// The index of the road sample nearest to `position`, with its
+    /// distance in metres, if one is within `max_distance_m`. Distances
+    /// are to the samples, not to the line between them.
+    pub fn nearest_sample_within(
+        &self,
+        position: [f64; 2],
+        max_distance_m: f64,
+    ) -> Option<(usize, f64)> {
+        let (cx, cy) = cell_of(position);
+        let reach = (max_distance_m / CELL_M).ceil() as i32;
+        let mut best: Option<(f64, u32)> = None;
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                let Some(indices) = self.cells.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &index in indices {
+                    let candidate = (
+                        distance_squared(self.points[index as usize], position),
+                        index,
+                    );
+                    if best.is_none_or(|current| candidate < current) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
+        let (squared, index) = best?;
+        let distance_m = squared.sqrt();
+        (distance_m <= max_distance_m).then_some((index as usize, distance_m))
+    }
+
     /// The nearest point on the road to `position`, however far away.
     ///
     /// Looks at every sixteenth sample first and then at the samples around
