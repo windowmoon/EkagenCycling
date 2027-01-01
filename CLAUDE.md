@@ -27,7 +27,7 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - `datastore`: データの置き場所の構成と目録(`manifest.json`)。
 - `datafetch`: 標高タイル、Geofabrik の地域の一覧、地域ファイル(.osm.pbf)の取得。通信は `Transport` トレイト越しで、試験は模擬の通信を使う。
 - `osm_extract`: 地域ファイルから、ルート沿いの帯(`Band`)にある要素を抜き出す(`extract`)。結果は独自の形式(`MapData`)で保存する。
-- `worldgen`: 道路、地形、樹木のメッシュの生成と、建物の配置(`World`。`buildings` が、部品の当てはめと輪郭の押し出しを決める。`props` が、船などの小物の配置を決める)。地表の種類の判定(`landcover`)と、固定アルゴリズムの乱数(`hash`)を持つ。頂点データを素の配列で返し、Bevy の型は使わない。
+- `worldgen`: 道路、地形、樹木のメッシュの生成と、建物の配置(`World`。`buildings` が、部品の当てはめと輪郭の押し出しを決める。`props` が、船などの小物の配置を決める。`rails` が、線路のメッシュと、停まっている列車の配置を決める)。地表の種類の判定(`landcover`)と、固定アルゴリズムの乱数(`hash`)を持つ。頂点データを素の配列で返し、Bevy の型は使わない。
 - `parts`: 部品セットの記述(RON。種別、寸法、正面の向き、出典)の読み込みと検査。模型(GLB)を、頂点ごとの色を持つメッシュとして読む(`PartMesh`。D-59)。同梱の部品セットは `assets/parts/generic/`。
 - `trainer`: 機器の値(`Readings`)、模擬入力(`simulated`)、Bluetooth の可用性の確認(`probe`)。
 - `app`: Bevy アプリ本体(実行ファイル `ekagencycling`)。`prepare`(ルートの準備を別スレッドで行う)、`ride_screen`(走行の進行と文字の表示)、`world_view`(3D の描画)、`part_models`(樹木、建物、小物の模型の読み込み)。
@@ -38,7 +38,7 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - `MapData` の型や抽出の内容を変えたら、`osm_extract::FORMAT_VERSION` を上げる(保存済みのファイルが切り出し直される)。`worldgen::hash` の計算は変えない(同じ種から同じ世界にならなくなる)。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない(FIT は `make_fit.py` が生成する)。
 
-- `ekagencycling.md`: 仕様書(版0.52)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.54)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 
@@ -56,7 +56,7 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - 画面での確認は、開発者が Windows のテスト機(Intel Iris Xe、4K の画面2枚、垂直同期は 30 fps)で、CI の配布物を使って行う。何を見てほしいかを具体的に伝える。フレームレートを測るときは `--no-vsync` を付けてもらう。
 - 開発者に何かを頼むときは、具体的なファイル名(フルパス)と、そのまま打てる実行コマンドを必ず示す。「ログを見てください」「森林のある区間で確認してください」のような、場所や手順を開発者に探させる書き方をしない。確認を頼むときに示すもの:
   - 配布物: CI の実行ページの URL、成果物の名前(`ekagencycling-windows`)、中の zip の名前(`ekagencycling-<版>-dev.<コミットの先頭12桁>-windows-x86_64.zip`)。
-  - 実行コマンド: 展開したフォルダーで打つ形で、オプションまで書く(例: `.\ekagencycling.exe --no-vsync --playback 30 "<GPXのパス>"`)。ルートファイルの場所は開発者しか知らないので、そこだけ置き換えてもらう。置き換える箇所は `<GPXのパス>` のように、そのまま打つと誤りだと分かる書き方にする(`C:\path\to\route.gpx` のような本物らしい例は、そのまま実行されてしまう)。市街地など、ルートの途中を見てもらうときは `--start-km <距離>` を使う。
+  - 実行コマンド: 展開したフォルダーで打つ形で、オプションまで書く(例: `.\ekagencycling.exe --no-vsync --playback 30 "<GPXのパス>"`)。ルートファイルの場所は開発者しか知らないので、そこだけ置き換えてもらう。置き換える箇所は `<GPXのパス>` のように、そのまま打つと誤りだと分かる書き方にする(`C:\path\to\route.gpx` のような本物らしい例は、そのまま実行されてしまう)。市街地など、ルートの途中を見てもらうときは `--start-km <距離>` を使う。走行再生中は、上下の矢印キーの長押しで加速・減速(上限 500 km/h)、PageUp・PageDown で 1 km 先・手前へ移動できる。
   - ログ: Windows は `%LOCALAPPDATA%\EkagenCycling\logs\ekagencycling.log`(1つ前の起動の分は `ekagencycling.previous.log`)。macOS は `~/Library/Application Support/EkagenCycling/logs/`、Linux は `~/.local/share/EkagenCycling/logs/`。探してほしい行は、文字列をそのまま示し、検索のコマンドも付ける(例: `Select-String -Path "$env:LOCALAPPDATA\EkagenCycling\logs\ekagencycling.log" -Pattern "tree models"`)。
   - 画面のどこを見るか、キー操作(F1、F2、F3 で描画距離。F5、F6、F7 で樹木を模型で描く距離。F9 で建物、F10 で樹木の表示の切り替え)も具体的に書く。速度は、目測ではなく、ログの `frame rate:` の行(10秒ごと)で比べる。
 - 仕様を変えたら、版を上げて変更履歴に1行足す。決定は D-xx、未決は Q-xx として記録する。

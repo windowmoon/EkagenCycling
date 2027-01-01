@@ -275,7 +275,30 @@ fn spawn_panel(mut commands: Commands) {
     ));
 }
 
-fn handle_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<RideState>) {
+/// How fast the playback speed changes while Up or Down is held, in km/h
+/// per second.
+const PLAYBACK_SPEED_RATE_KMH_PER_S: f64 = 40.0;
+/// The fastest playback the keys can reach, in km/h. Faster than the speed
+/// that can be asked for when starting: it is for getting to a part of the
+/// route worth looking at.
+const PLAYBACK_KEY_MAX_KMH: f64 = 500.0;
+/// How far PageUp and PageDown move the rider along the route, in metres.
+const PLAYBACK_JUMP_M: f64 = 1000.0;
+
+/// The playback speed after the keys have had their say: `stepped` is the
+/// sum of the steps of the keys pressed this frame, `held` is 1 while Up is
+/// held, -1 while Down is, and `dt_s` is the time since the last frame.
+fn playback_speed_after(speed_kmh: f64, stepped: f64, held: f64, dt_s: f64) -> f64 {
+    let (min, _) = PLAYBACK_SPEED_RANGE_KMH;
+    (speed_kmh + stepped + held * PLAYBACK_SPEED_RATE_KMH_PER_S * dt_s.clamp(0.0, 0.25))
+        .clamp(min, PLAYBACK_KEY_MAX_KMH)
+}
+
+fn handle_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time<Real>>,
+    mut state: ResMut<RideState>,
+) {
     let RideState::Riding(active) = state.as_mut() else {
         return;
     };
@@ -308,7 +331,9 @@ fn handle_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<RideState>) {
             }
         }
         Drive::Playback { speed_kmh, paused } => {
-            let mut new_speed = *speed_kmh;
+            // A press is a step; holding Up or Down keeps changing the
+            // speed.
+            let mut stepped = 0.0;
             for (key, delta) in [
                 (KeyCode::ArrowUp, 1.0),
                 (KeyCode::ArrowDown, -1.0),
@@ -316,17 +341,26 @@ fn handle_keys(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<RideState>) {
                 (KeyCode::ArrowLeft, -10.0),
             ] {
                 if keys.just_pressed(key) {
-                    new_speed += delta;
+                    stepped += delta;
                 }
             }
-            let (min, max) = PLAYBACK_SPEED_RANGE_KMH;
-            new_speed = new_speed.clamp(min, max);
+            let held = f64::from(i8::from(keys.pressed(KeyCode::ArrowUp)))
+                - f64::from(i8::from(keys.pressed(KeyCode::ArrowDown)));
+            let new_speed = playback_speed_after(*speed_kmh, stepped, held, time.delta_secs_f64());
             if new_speed != *speed_kmh {
                 *speed_kmh = new_speed;
                 active.ride.set_propulsion(constant_speed(new_speed));
             }
             if keys.just_pressed(KeyCode::Space) {
                 *paused = !*paused;
+            }
+            // Jump along the route, to get to a part worth looking at.
+            let jump = f64::from(i8::from(keys.just_pressed(KeyCode::PageUp)))
+                - f64::from(i8::from(keys.just_pressed(KeyCode::PageDown)));
+            if jump != 0.0 {
+                let target = active.ride.distance_m() + jump * PLAYBACK_JUMP_M;
+                active.ride.jump_to(target);
+                info!("jumped to {:.1} km", active.ride.distance_m() / 1000.0);
             }
         }
     }
@@ -489,7 +523,8 @@ impl PanelData {
                      PageUp/PageDown cadence, Home/End heart rate"
                 }
                 PanelMode::Playback { .. } => {
-                    "Keys: Up/Down speed ±1 km/h, Right/Left ±10 km/h, Space pause"
+                    "Keys: Up/Down speed (hold to keep changing), Right/Left ±10 km/h, \
+                     PageUp/PageDown jump 1 km, Space pause"
                 }
             }
             .to_owned(),
@@ -524,6 +559,32 @@ fn format_duration(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_keys_change_the_speed_within_limits() {
+        // A press is one step.
+        assert_eq!(playback_speed_after(30.0, 1.0, 0.0, 0.016), 31.0);
+        assert_eq!(playback_speed_after(30.0, -10.0, 0.0, 0.016), 20.0);
+        // Holding Up for a second adds the rate; Down takes it away.
+        let mut speed = 30.0;
+        for _ in 0..100 {
+            speed = playback_speed_after(speed, 0.0, 1.0, 0.01);
+        }
+        assert!((speed - 30.0 - PLAYBACK_SPEED_RATE_KMH_PER_S).abs() < 1e-6);
+        for _ in 0..100 {
+            speed = playback_speed_after(speed, 0.0, -1.0, 0.01);
+        }
+        assert!((speed - 30.0).abs() < 1e-6);
+        // Both held cancel out; nothing held changes nothing.
+        assert_eq!(playback_speed_after(30.0, 0.0, 0.0, 0.5), 30.0);
+        // The limits hold, and one very slow frame is not a leap.
+        assert_eq!(playback_speed_after(2.0, -10.0, -1.0, 1.0), 1.0);
+        assert_eq!(
+            playback_speed_after(499.0, 10.0, 1.0, 1.0),
+            PLAYBACK_KEY_MAX_KMH
+        );
+        assert_eq!(playback_speed_after(30.0, 0.0, 1.0, 100.0), 40.0);
+    }
 
     #[test]
     fn durations_are_formatted_as_hours_minutes_seconds() {
