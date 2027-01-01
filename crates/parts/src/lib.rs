@@ -40,6 +40,12 @@ pub enum PartKind {
     Boat,
     /// A ship, for the sea and large lakes.
     Ship,
+    /// The engine at the head of a train of wagons.
+    Locomotive,
+    /// A wagon or carriage pulled by a locomotive.
+    Wagon,
+    /// A car of a train whose cars are all alike: an electric set, a tram.
+    Railcar,
 }
 
 /// The side of the model that is its front, in the axes of the glTF file

@@ -217,6 +217,10 @@ fn prepare(path: &Path, context: &Context<'_>) -> Result<Prepared, String> {
         ..WorldSettings::default()
     };
     let world = World::new(&route, elevation, map.as_ref(), settings);
+    if world.has_rails() {
+        let (lines, cars) = world.rail_stats();
+        bevy::log::info!("railways: {lines} lines, {cars} train cars standing on them");
+    }
     if world.has_buildings() {
         // Whether the parts and the limits suit this map data.
         let stats = world.building_stats();

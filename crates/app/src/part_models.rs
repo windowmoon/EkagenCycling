@@ -153,7 +153,10 @@ impl BuildingModels {
                 | PartKind::Shrub
                 | PartKind::Rock
                 | PartKind::Boat
-                | PartKind::Ship => {
+                | PartKind::Ship
+                | PartKind::Locomotive
+                | PartKind::Wagon
+                | PartKind::Railcar => {
                     continue;
                 }
             };
@@ -234,6 +237,9 @@ impl PropModels {
             let kind = match part.kind {
                 PartKind::Boat => PropKind::Boat,
                 PartKind::Ship => PropKind::Ship,
+                PartKind::Locomotive => PropKind::Locomotive,
+                PartKind::Wagon => PropKind::Wagon,
+                PartKind::Railcar => PropKind::Railcar,
                 _ => continue,
             };
             let mesh = set
@@ -425,6 +431,18 @@ mod tests {
         let models = test_support::bundled_props();
         assert_eq!(models.by_kind[&PropKind::Boat].len(), 25);
         assert_eq!(models.by_kind[&PropKind::Ship].len(), 8);
+        assert_eq!(models.by_kind[&PropKind::Locomotive].len(), 9);
+        assert_eq!(models.by_kind[&PropKind::Wagon].len(), 14);
+        assert_eq!(models.by_kind[&PropKind::Railcar].len(), 18);
+        // The cars of a train are a fixed distance apart, so every model
+        // must be a little shorter than that.
+        for kind in [PropKind::Locomotive, PropKind::Wagon, PropKind::Railcar] {
+            for model in &models.by_kind[&kind] {
+                let (low, high) = model.mesh.bounds();
+                let length = high[2] - low[2];
+                assert!((8.0..10.4).contains(&length), "a car {length} m long");
+            }
+        }
         assert!(PropModels::load(Path::new("/nonexistent")).is_err());
     }
 

@@ -291,7 +291,9 @@ enum Product {
     /// Trees to draw as models.
     Trees(Option<(WorldPoint, Vec<TreePlacement>)>),
     Buildings(Option<BuildingPlan>),
-    Props(Option<(WorldPoint, Vec<PropPlacement>)>),
+    /// The props of a chunk and the railway track in it, relative to the
+    /// same origin. `None` if the chunk has neither.
+    Props(Option<(WorldPoint, Vec<PropPlacement>, Option<MeshData>)>),
 }
 
 /// The meshes of the building models, in the order world generation
@@ -694,7 +696,17 @@ fn start_world(
                         Job::Trees(id, level, false) => {
                             Product::Mesh(world.vegetation_chunk_mesh(id, level))
                         }
-                        Job::Props(id) => Product::Props(world.prop_chunk(id)),
+                        Job::Props(id) => {
+                            let track = world.rail_chunk_mesh(id);
+                            let props = world.prop_chunk(id);
+                            Product::Props(match (props, track) {
+                                (Some((origin, props)), track) => Some((origin, props, track)),
+                                (None, Some(track)) => {
+                                    Some((world.scenery_origin(id), Vec::new(), Some(track)))
+                                }
+                                (None, None) => None,
+                            })
+                        }
                         Job::Buildings(id, detail) => {
                             Product::Buildings(world.building_chunk(id, detail))
                         }
@@ -888,8 +900,8 @@ fn request_chunks(
         }
     }
 
-    // --- Props ---
-    if loader.prop_meshes.is_some() {
+    // --- Props and railway track ---
+    if loader.prop_meshes.is_some() || world.has_rails() {
         let range = PROP_RANGE_M.min(load_m);
         let keep: HashSet<ChunkId> = near(range + chunk_size).into_iter().collect();
         loader.props.retain(|id, state| {
@@ -1025,16 +1037,24 @@ fn receive_chunks(
                 let Product::Props(props) = product else {
                     continue;
                 };
-                let entity = match (props, &loader.prop_meshes) {
-                    (Some((origin, props)), Some(models)) => {
-                        let parent = commands
-                            .spawn((
-                                PropChunk,
-                                WorldAnchor(origin),
-                                Transform::default(),
-                                Visibility::default(),
-                            ))
-                            .id();
+                let entity = props.map(|(origin, props, track)| {
+                    let parent = commands
+                        .spawn((
+                            PropChunk,
+                            WorldAnchor(origin),
+                            Transform::default(),
+                            Visibility::default(),
+                        ))
+                        .id();
+                    if let Some(track) = track {
+                        commands.spawn((
+                            Mesh3d(meshes.add(to_bevy_mesh(track))),
+                            MeshMaterial3d(loader.material.clone()),
+                            Transform::default(),
+                            ChildOf(parent),
+                        ));
+                    }
+                    if let Some(models) = &loader.prop_meshes {
                         let bundles: Vec<_> = props
                             .iter()
                             .filter_map(|prop| {
@@ -1049,10 +1069,9 @@ fn receive_chunks(
                             })
                             .collect();
                         commands.spawn_batch(bundles);
-                        Some(parent)
                     }
-                    _ => None,
-                };
+                    parent
+                });
                 loader.props.insert(id, Some(entity));
                 // A chunk without props is not worth a note.
                 shown += usize::from(entity.is_some());
@@ -2086,6 +2105,63 @@ mod tests {
         run_until_ready(&mut plain);
         assert_eq!(count::<Prop>(&mut plain), 0);
         assert!(plain.world().resource::<ChunkLoader>().props.is_empty());
+    }
+
+    #[test]
+    fn railways_and_trains_are_drawn() {
+        use ekagen_osm_extract::{Line, LineKind};
+        // Fifty lines running east from the test route, 400 m long.
+        let lines = (0..50)
+            .map(|index| Line {
+                kind: LineKind::Railway,
+                id: index + 1,
+                points: vec![
+                    Coord::from_degrees(38.009 + 0.0002 * index as f64, 140.001),
+                    Coord::from_degrees(38.009 + 0.0002 * index as f64, 140.0055),
+                ],
+                bridge: false,
+                tunnel: false,
+                width_m: None,
+            })
+            .collect();
+        let map = MapData {
+            lines,
+            ..MapData::default()
+        };
+        let terrain: Arc<dyn ElevationSource> = Arc::new(|_: LatLon| Some(80.0));
+        let world = Arc::new(World::new(
+            &test_route(),
+            terrain,
+            Some(&map),
+            WorldSettings::default(),
+        ));
+        assert!(world.has_rails());
+        let (_, cars) = world.rail_stats();
+        assert!(cars > 10, "{cars} cars");
+
+        // Without models the track is drawn all the same.
+        let mut plain = test_app(Arc::clone(&world), 1500.0);
+        plain.insert_resource(DrawDistance { metres: 2000.0 });
+        run_until_ready(&mut plain);
+        assert!(count::<PropChunk>(&mut plain) > 0);
+        assert_eq!(count::<Prop>(&mut plain), 0);
+
+        let mut app = test_app(world, 1500.0);
+        app.insert_resource(PropModelSet(Some(
+            crate::part_models::test_support::bundled_props(),
+        )));
+        app.insert_resource(DrawDistance { metres: 2000.0 });
+        run_until_ready(&mut app);
+        assert_eq!(count::<Prop>(&mut app), cars);
+        // The track is a mesh child of a prop chunk that is not a prop.
+        let mut meshes = app
+            .world_mut()
+            .query_filtered::<&ChildOf, (With<Mesh3d>, Without<Prop>)>();
+        let tracks = meshes
+            .iter(app.world())
+            .filter(|parent| app.world().get::<PropChunk>(parent.0).is_some())
+            .count();
+        assert!(tracks > 0);
     }
 
     #[test]

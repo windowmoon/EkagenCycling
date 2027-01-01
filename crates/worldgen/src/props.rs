@@ -17,6 +17,12 @@ use crate::world::{World, WorldPoint};
 pub enum PropKind {
     Boat,
     Ship,
+    /// The engine at the head of a train of wagons.
+    Locomotive,
+    /// A wagon or carriage pulled by a locomotive.
+    Wagon,
+    /// A car of a train whose cars are all alike: an electric set, a tram.
+    Railcar,
 }
 
 /// Where to draw one prop.
@@ -95,21 +101,17 @@ impl World {
     /// The props in a terrain chunk, in a fixed order, or `None` if there
     /// are none.
     pub fn prop_chunk(&self, id: ChunkId) -> Option<(WorldPoint, Vec<PropPlacement>)> {
-        // Water is known from the map data or from terrain below the sea.
-        if self.landcover.is_empty() && !self.has_terrain() {
-            return None;
-        }
         let seed = self.settings.seed;
         let size = self.terrain_chunk_size_m();
         let (west, south) = (f64::from(id.x) * size, f64::from(id.y) * size);
-        let origin = WorldPoint {
-            east_m: west,
-            north_m: south,
-            up_m: self.ground_height_m(west + size / 2.0, south + size / 2.0),
-        };
+        let origin = self.scenery_origin(id);
 
-        let mut placements = Vec::new();
-        for scatter in &SCATTERS {
+        // Trains stand where the railways are.
+        let mut placements = self.train_cars_in(id, origin);
+        // Water is known from the map data or from terrain below the sea.
+        let water_known = !self.landcover.is_empty() || self.has_terrain();
+        let scatters: &[Scatter] = if water_known { &SCATTERS } else { &[] };
+        for scatter in scatters {
             let cell = scatter.cell_m;
             let first_column = (west / cell).floor() as i64;
             let last_column = ((west + size) / cell).ceil() as i64;

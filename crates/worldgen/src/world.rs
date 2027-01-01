@@ -9,6 +9,7 @@ use ekagen_terrain::ElevationSource;
 
 use crate::buildings::{BuildingSettings, Buildings};
 use crate::landcover::{Cover, CoverAt, Landcover};
+use crate::rails::Rails;
 use crate::road_index::RoadIndex;
 
 /// The numbers that shape the world.
@@ -130,6 +131,7 @@ pub struct World {
     has_terrain: bool,
     pub(crate) landcover: Landcover,
     pub(crate) buildings: Buildings,
+    pub(crate) rails: Rails,
 }
 
 impl World {
@@ -170,7 +172,12 @@ impl World {
             .map(|map| Buildings::new(map, &projection, chunk_size_m, &settings.buildings))
             .unwrap_or_default();
 
+        let rails = map
+            .map(|map| Rails::new(map, &projection, chunk_size_m, settings.seed))
+            .unwrap_or_default();
+
         Self {
+            rails,
             buildings,
             settings,
             projection,

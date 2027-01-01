@@ -35,6 +35,7 @@ mod hash;
 mod landcover;
 mod mesh;
 mod props;
+mod rails;
 mod road;
 mod road_index;
 mod terrain;
