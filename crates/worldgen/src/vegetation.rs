@@ -28,6 +28,9 @@ use crate::world::{World, WorldPoint};
 /// The share of trees drawn at each level of detail, nearest first.
 pub const TREE_DENSITIES: [f64; 4] = [1.0, 0.4, 0.15, 0.08];
 
+/// How far trees keep from the edge of a road of the map data, in metres.
+const ROAD_EDGE_M: f64 = 1.5;
+
 /// Salts for the different uses of random numbers in this module.
 const SALT_KEEP: u64 = 10;
 const SALT_JITTER_EAST: u64 = 11;
@@ -133,6 +136,11 @@ impl World {
                     .nearest_within([east_m, north_m], settings.tree_clearance_m)
                     .is_some()
                 {
+                    continue;
+                }
+                // No tree stands on a road, or with its trunk right at the
+                // edge of one.
+                if self.roads.covers([east_m, north_m], ROAD_EDGE_M) {
                     continue;
                 }
                 trees.push(Tree {
@@ -381,6 +389,54 @@ mod tests {
         assert!(
             near_road > 100,
             "the test looked at {near_road} trees near the road"
+        );
+    }
+
+    #[test]
+    fn trees_keep_off_the_roads_of_the_map_data() {
+        use ekagen_geo::LocalPoint;
+        use ekagen_osm_extract::{Coord, Line, LineKind, RoadClass};
+        // A forest with a road through it, east to west, 400 m north of
+        // the middle of the route.
+        let route = straight_route(2000.0, 0.02);
+        let projection = projection_of(&route);
+        let mut map = map_of(vec![rectangle(
+            &projection,
+            AreaKind::Forest,
+            1,
+            [-2000.0, -2000.0, 2000.0, 2000.0],
+        )]);
+        let corner = |east_m: f64, north_m: f64| {
+            let position = projection
+                .to_latlon(LocalPoint { east_m, north_m })
+                .expect("near the origin");
+            Coord::from_degrees(position.lat_deg(), position.lon_deg())
+        };
+        map.lines = vec![Line {
+            kind: LineKind::Road(RoadClass::Primary),
+            id: 1,
+            points: vec![corner(330.0, 400.0), corner(1000.0, 400.0)],
+            bridge: false,
+            tunnel: false,
+            width_m: None,
+        }];
+        let world = World::new(
+            &route,
+            flat_terrain(100.0),
+            Some(&map),
+            WorldSettings::default(),
+        );
+        let trees = world.trees_in(ChunkId { x: 2, y: 1 });
+        assert!(trees.len() > 1500, "{} trees", trees.len());
+        // The road is 8 m wide: nothing within 5.5 m of its centre line,
+        // and trees right up to that.
+        let nearest = trees
+            .iter()
+            .map(|tree| (tree.base.north_m - 400.0).abs())
+            .fold(f64::MAX, f64::min);
+        assert!(
+            (5.5..9.0).contains(&nearest),
+            "the nearest tree is {nearest} m away"
         );
     }
 

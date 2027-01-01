@@ -217,8 +217,8 @@ fn prepare(path: &Path, context: &Context<'_>) -> Result<Prepared, String> {
         ..WorldSettings::default()
     };
     let world = World::new(&route, elevation, map.as_ref(), settings);
-    if world.has_side_roads() {
-        bevy::log::info!("other roads: {}", world.side_road_count());
+    if world.has_roads() {
+        bevy::log::info!("other roads: {}", world.road_count());
     }
     if world.has_rails() {
         let (lines, cars) = world.rail_stats();

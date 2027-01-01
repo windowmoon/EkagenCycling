@@ -11,10 +11,10 @@
 //!
 //! # Loading
 //!
-//! The road is built once when the ride starts. Terrain and trees are built
-//! in square chunks on background threads as the rider approaches, and
-//! removed once they are far behind, so that neither memory nor frame time
-//! grows with the length of the route (spec 5.8).
+//! Everything is built in square chunks on background threads as the rider
+//! approaches, and removed once it is far behind, so that neither memory
+//! nor frame time grows with the length of the route (spec 5.8). No road
+//! is built from the route: roads come from the map data (spec D-61).
 //!
 //! Trees are drawn close to the rider only, and thinned out with distance
 //! (spec 5.5). Beyond that a forest is just dark ground. The nearest trees
@@ -684,26 +684,6 @@ fn start_world(
     });
     let model_trees = tree_meshes.is_some();
 
-    let road_material = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.9,
-        reflectance: 0.2,
-        // The side faces are seen from outside only, but drawing both
-        // sides costs little and avoids holes if a bend folds the road.
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
-    for chunk in 0..world.road_chunk_count() {
-        let (origin, mesh) = world.road_chunk_mesh(chunk);
-        commands.spawn((
-            Mesh3d(meshes.add(to_bevy_mesh(mesh))),
-            MeshMaterial3d(road_material.clone()),
-            WorldAnchor(origin),
-            Transform::default(),
-        ));
-    }
-
     if world.has_terrain() {
         // Terrain below sea level is under water. One large flat square
         // that follows the rider stands in for the sea; lakes and rivers
@@ -779,7 +759,7 @@ fn start_world(
                             // Roads first, so that where a railway crosses
                             // one the track is what is seen.
                             let on_the_ground: Vec<MeshData> =
-                                [world.side_road_chunk_mesh(id), world.rail_chunk_mesh(id)]
+                                [world.road_chunk_mesh(id), world.rail_chunk_mesh(id)]
                                     .into_iter()
                                     .flatten()
                                     .collect();
@@ -806,9 +786,9 @@ fn start_world(
         }
     }
     info!(
-        "world started: {} road chunk(s), {workers} building thread(s), terrain data: {}, map data: {}, \
+        "world started: {} road(s), {workers} building thread(s), terrain data: {}, map data: {}, \
          buildings: {}, tree models: {}, building models: {}",
-        world.road_chunk_count(),
+        world.road_count(),
         if world.has_terrain() { "yes" } else { "no" },
         if world.has_landcover() { "yes" } else { "no" },
         world.building_count(),
@@ -986,7 +966,7 @@ fn request_chunks(
     }
 
     // --- Props and railway track ---
-    if loader.prop_meshes.is_some() || world.has_rails() || world.has_side_roads() {
+    if loader.prop_meshes.is_some() || world.has_rails() || world.has_roads() {
         let range = PROP_RANGE_M.min(load_m);
         let keep: HashSet<ChunkId> = near(range + chunk_size).into_iter().collect();
         loader.props.retain(|id, state| {
@@ -1603,11 +1583,9 @@ mod tests {
         assert!(expected > 20, "only {expected} chunks in range");
         assert_eq!(count::<TerrainChunk>(&mut app), expected);
         assert_eq!(count::<Sea>(&mut app), 1);
-        // Road chunks and terrain chunks are both anchored in the world.
-        assert_eq!(
-            count::<WorldAnchor>(&mut app),
-            expected + world.road_chunk_count()
-        );
+        // Without map data there is nothing else in the world: no road is
+        // drawn from the route.
+        assert_eq!(count::<WorldAnchor>(&mut app), expected);
     }
 
     #[test]
@@ -2275,7 +2253,7 @@ mod tests {
             Some(&map),
             WorldSettings::default(),
         ));
-        assert!(world.has_side_roads());
+        assert!(world.has_roads());
         assert!(!world.has_rails());
 
         // No models are needed for roads.

@@ -4,11 +4,13 @@
 //! source into plain mesh data (positions, normals, colours, indices); the
 //! application converts that into whatever its renderer needs.
 //!
-//! So far the world is the road, the terrain around it coloured by what
-//! covers the ground (forest, farmland, water and so on), and the trees of
-//! the forests: as simple generated shapes, or as placements for the
-//! application to draw with models. Buildings are placements of parts
-//! where an outline fits one, and extruded outlines elsewhere.
+//! So far the world is the terrain, coloured by what covers the ground
+//! (forest, farmland, water and so on) and levelled along the rider's
+//! line; the roads and railways of the map data, laid on it; the trees of
+//! the forests; buildings; and boats and trains for the fun of it.
+//!
+//! No road is built from the route file: it says where the rider goes and
+//! how high, and the roads come from the map data (spec D-61).
 //!
 //! # Coordinates
 //!
@@ -24,11 +26,13 @@
 //!
 //! # Heights
 //!
-//! The road follows the elevation in the route file, exactly as the
+//! The rider follows the elevation in the route file, exactly as the
 //! trainer gradient does, so what the rider sees and what the rider feels
 //! always agree (spec 5.3). The terrain comes from the elevation source and
-//! is bent to meet the road: level with it next to the road, blending into
-//! the real terrain over a set distance.
+//! is bent to meet the rider's line: level with it alongside, blending
+//! into the real terrain over a set distance. A road of the map data that
+//! lies there is laid on that levelled ground, and so climbs as the
+//! trainer does.
 
 mod buildings;
 mod hash;
@@ -36,9 +40,8 @@ mod landcover;
 mod mesh;
 mod props;
 mod rails;
-mod road;
 mod road_index;
-mod side_roads;
+mod roads;
 mod terrain;
 mod vegetation;
 mod world;

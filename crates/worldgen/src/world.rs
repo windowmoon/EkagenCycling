@@ -11,7 +11,7 @@ use crate::buildings::{BuildingSettings, Buildings};
 use crate::landcover::{Cover, CoverAt, Landcover};
 use crate::rails::Rails;
 use crate::road_index::RoadIndex;
-use crate::side_roads::SideRoads;
+use crate::roads::Roads;
 
 /// The numbers that shape the world.
 ///
@@ -35,8 +35,6 @@ pub struct WorldSettings {
     pub terrain_cell_m: f64,
     /// The number of grid cells along each side of a terrain chunk.
     pub terrain_chunk_cells: usize,
-    /// The length of road in one road chunk, in metres.
-    pub road_chunk_m: f64,
     /// The seed of everything random about the world. The same inputs and
     /// the same seed always give the same world (spec 5.6).
     pub seed: u64,
@@ -62,7 +60,6 @@ impl Default for WorldSettings {
             road_clearance_m: 0.15,
             terrain_cell_m: 10.0,
             terrain_chunk_cells: 32,
-            road_chunk_m: 500.0,
             seed: 0,
             tree_spacing_m: 7.0,
             conifer_share: 0.5,
@@ -133,7 +130,7 @@ pub struct World {
     pub(crate) landcover: Landcover,
     pub(crate) buildings: Buildings,
     pub(crate) rails: Rails,
-    pub(crate) side_roads: SideRoads,
+    pub(crate) roads: Roads,
 }
 
 impl World {
@@ -188,12 +185,12 @@ impl World {
             })
             .unwrap_or_default();
 
-        let side_roads = map
-            .map(|map| SideRoads::new(map, &projection, chunk_size_m, &road))
+        let roads = map
+            .map(|map| Roads::new(map, &projection, chunk_size_m))
             .unwrap_or_default();
 
         Self {
-            side_roads,
+            roads,
             rails,
             buildings,
             settings,
@@ -340,10 +337,6 @@ impl World {
                 }
             }
         }
-    }
-
-    pub(crate) fn spacing_m(&self) -> f64 {
-        self.spacing_m
     }
 }
 

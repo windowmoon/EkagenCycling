@@ -112,21 +112,6 @@ impl RoadIndex {
         (distance_m <= max_distance_m).then_some((index as usize, distance_m))
     }
 
-    /// The way the road runs at a sample, a unit vector (east, north).
-    pub fn direction_at(&self, sample: usize) -> [f64; 2] {
-        let last = self.points.len() - 1;
-        let (a, b) = (
-            self.points[sample.saturating_sub(1).min(last)],
-            self.points[(sample + 1).min(last)],
-        );
-        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-        if length > 0.0 {
-            [(b[0] - a[0]) / length, (b[1] - a[1]) / length]
-        } else {
-            [0.0, 1.0]
-        }
-    }
-
     /// The nearest point on the road to `position`, however far away.
     ///
     /// Looks at every sixteenth sample first and then at the samples around

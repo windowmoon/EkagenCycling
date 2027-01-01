@@ -1,15 +1,14 @@
-//! The roads of the map data other than the one being ridden.
+//! The roads.
 //!
-//! They are drawn as flat ribbons laid on the ground, as wide as their
-//! kind says. Nobody rides them, so they need no more than that. Tunnels
+//! Every road of the map data is drawn, the one being ridden among them,
+//! as a flat ribbon laid on the ground, as wide as its kind says. Tunnels
 //! are left out; a bridge runs straight from one end to the other.
 //!
-//! The road being ridden is drawn from the route file, and the map data
-//! has the same road a few metres to one side (spec 5.4). So pieces of
-//! road that run along the route, right next to it, are left out. For the
-//! same reason a road that joins the route ends a few metres short of
-//! where the route is drawn, or beyond it: such a road is carried on to
-//! the route's centre line.
+//! The route file is not used for drawing roads at all (spec D-61): it
+//! says where the rider goes, and how high. The ground next to the
+//! rider's line is levelled to the height the route file gives, so the
+//! road of the map data that lies there climbs as the trainer does. Where
+//! the map data has no road, none is drawn.
 
 use std::collections::BTreeMap;
 
@@ -17,7 +16,6 @@ use ekagen_geo::LocalProjection;
 use ekagen_osm_extract::{LineKind, MapData, RoadClass};
 
 use crate::mesh::MeshData;
-use crate::road_index::RoadIndex;
 use crate::terrain::ChunkId;
 use crate::world::{World, WorldPoint};
 
@@ -26,20 +24,6 @@ const STEP_M: f64 = 8.0;
 /// How far above the ground the surface lies, in metres: enough not to
 /// flicker against the terrain, which is drawn from a coarser grid.
 const LIFT_M: f64 = 0.12;
-/// A piece of road that runs along the route with both its ends this
-/// close to the route's centre line is the route itself in the map data,
-/// and is left out. Metres.
-const SAME_ROAD_M: f64 = 8.0;
-/// How nearly a piece must run along the route to be taken for it: the
-/// cosine of the angle between them.
-const SAME_ROAD_COSINE: f64 = 0.7;
-/// A road that ends this close to the route's centre line joins the
-/// route, and is carried on to the centre line. Metres.
-const JOIN_M: f64 = 20.0;
-/// How far above the ground the surface lies under and right beside the
-/// route, in metres: lower than elsewhere, to stay clear of the route's
-/// own surface.
-const LIFT_AT_ROUTE_M: f64 = 0.03;
 
 /// Colours, in linear RGB.
 const PAVED: [f32; 4] = [0.07, 0.07, 0.075, 1.0];
@@ -64,7 +48,7 @@ fn default_width_m(class: RoadClass) -> f64 {
 
 /// One road in the world plane.
 #[derive(Debug, Clone, PartialEq)]
-struct SideRoad {
+struct Road {
     /// Points every [`STEP_M`] or closer along the road.
     points: Vec<[f64; 2]>,
     /// The direction to the right of the road at each point, a unit
@@ -77,21 +61,31 @@ struct SideRoad {
 
 /// All the other roads of a world.
 #[derive(Debug, Default)]
-pub(crate) struct SideRoads {
-    roads: Vec<SideRoad>,
+pub(crate) struct Roads {
+    roads: Vec<Road>,
     /// The pieces of road by the chunk they start in: the road and the
     /// index of the piece's first point.
     by_chunk: BTreeMap<ChunkId, Vec<(u32, u32)>>,
+    /// The same pieces by the cell their middle is in, for finding the
+    /// roads near a point.
+    by_cell: BTreeMap<(i32, i32), Vec<(u32, u32)>>,
 }
 
-impl SideRoads {
-    pub fn new(
-        map: &MapData,
-        projection: &LocalProjection,
-        chunk_size_m: f64,
-        route: &RoadIndex,
-    ) -> Self {
-        let mut side_roads = Self::default();
+/// The size of the cells roads are looked up by, in metres. Larger than
+/// any piece of road is long and any road is wide, so that everything near
+/// a point is in its cell or the eight around it.
+const CELL_M: f64 = 48.0;
+
+fn cell_of(point: [f64; 2]) -> (i32, i32) {
+    (
+        (point[0] / CELL_M).floor() as i32,
+        (point[1] / CELL_M).floor() as i32,
+    )
+}
+
+impl Roads {
+    pub fn new(map: &MapData, projection: &LocalProjection, chunk_size_m: f64) -> Self {
+        let mut roads = Self::default();
         for line in &map.lines {
             let LineKind::Road(class) = line.kind else {
                 continue;
@@ -111,27 +105,6 @@ impl SideRoads {
             if corners.len() < 2 {
                 continue;
             }
-            // Carry a road that ends beside the route on to its centre
-            // line: `end` is the end, `inner` the corner before it. A road
-            // that runs along the route there is the route itself, and is
-            // not joined to it.
-            let joined = |end: [f64; 2], inner: [f64; 2]| -> Option<[f64; 2]> {
-                let (sample, distance_m) = route.nearest_sample_within(end, JOIN_M)?;
-                let length = (end[0] - inner[0]).hypot(end[1] - inner[1]).max(1e-9);
-                let along = route.direction_at(sample);
-                let cosine =
-                    ((end[0] - inner[0]) * along[0] + (end[1] - inner[1]) * along[1]) / length;
-                (distance_m > 0.5 && cosine.abs() < SAME_ROAD_COSINE)
-                    .then(|| route.points()[sample])
-            };
-            let mut corners = corners;
-            if let Some(on_route) = joined(corners[0], corners[1]) {
-                corners.insert(0, on_route);
-            }
-            let last = corners.len() - 1;
-            if let Some(on_route) = joined(corners[last], corners[last - 1]) {
-                corners.push(on_route);
-            }
             let points = resample(&corners);
             if points.len() < 2 {
                 continue;
@@ -142,42 +115,28 @@ impl SideRoads {
                 .filter(|width| width.is_finite() && (1.0..=40.0).contains(width))
                 .unwrap_or_else(|| default_width_m(class));
             let sides = sides_of(&points);
-            let index = side_roads.roads.len() as u32;
-            // Whether a piece is the route itself in the map data: right
-            // beside the route and running along it. A road that crosses
-            // or joins the route is beside it too, but runs across it.
-            let is_the_route = |a: [f64; 2], b: [f64; 2]| {
-                let (Some((sample, _)), Some(_)) = (
-                    route.nearest_sample_within(a, SAME_ROAD_M),
-                    route.nearest_sample_within(b, SAME_ROAD_M),
-                ) else {
-                    return false;
-                };
-                let length = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
-                let along = route.direction_at(sample);
-                let cosine = ((b[0] - a[0]) * along[0] + (b[1] - a[1]) * along[1]) / length;
-                cosine.abs() >= SAME_ROAD_COSINE
-            };
-            let mut any = false;
+            let index = roads.roads.len() as u32;
             for piece in 0..points.len() - 1 {
-                if is_the_route(points[piece], points[piece + 1]) {
-                    continue;
-                }
                 let chunk = ChunkId {
                     x: (points[piece][0] / chunk_size_m).floor() as i32,
                     y: (points[piece][1] / chunk_size_m).floor() as i32,
                 };
-                side_roads
+                roads
                     .by_chunk
                     .entry(chunk)
                     .or_default()
                     .push((index, piece as u32));
-                any = true;
+                let middle = [
+                    (points[piece][0] + points[piece + 1][0]) / 2.0,
+                    (points[piece][1] + points[piece + 1][1]) / 2.0,
+                ];
+                roads
+                    .by_cell
+                    .entry(cell_of(middle))
+                    .or_default()
+                    .push((index, piece as u32));
             }
-            if !any {
-                continue;
-            }
-            side_roads.roads.push(SideRoad {
+            roads.roads.push(Road {
                 points,
                 sides,
                 half_width_m: width_m / 2.0,
@@ -185,11 +144,44 @@ impl SideRoads {
                 bridge: line.bridge,
             });
         }
-        side_roads
+        roads
     }
 
     pub fn is_empty(&self) -> bool {
         self.by_chunk.is_empty()
+    }
+
+    /// Whether a point is on a road, or within `margin_m` of its edge.
+    pub fn covers(&self, point: [f64; 2], margin_m: f64) -> bool {
+        let (cx, cy) = cell_of(point);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let Some(pieces) = self.by_cell.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &(road, piece) in pieces {
+                    let road = &self.roads[road as usize];
+                    let (a, b) = (road.points[piece as usize], road.points[piece as usize + 1]);
+                    // The distance from the point to the piece.
+                    let (along, to_point) = (
+                        [b[0] - a[0], b[1] - a[1]],
+                        [point[0] - a[0], point[1] - a[1]],
+                    );
+                    let length_squared = along[0] * along[0] + along[1] * along[1];
+                    let t = if length_squared > 0.0 {
+                        ((to_point[0] * along[0] + to_point[1] * along[1]) / length_squared)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let distance = (to_point[0] - along[0] * t).hypot(to_point[1] - along[1] * t);
+                    if distance <= road.half_width_m + margin_m {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The number of roads drawn, for the log.
@@ -248,24 +240,24 @@ fn sides_of(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
 }
 
 impl World {
-    /// Whether the map data has roads other than the route to draw.
-    pub fn has_side_roads(&self) -> bool {
-        !self.side_roads.is_empty()
+    /// Whether the map data has any roads to draw.
+    pub fn has_roads(&self) -> bool {
+        !self.roads.is_empty()
     }
 
-    /// The number of roads other than the route that are drawn.
-    pub fn side_road_count(&self) -> usize {
-        self.side_roads.len()
+    /// The number of roads that are drawn.
+    pub fn road_count(&self) -> usize {
+        self.roads.len()
     }
 
-    /// The other roads in a terrain chunk as one mesh, relative to
+    /// The roads in a terrain chunk as one mesh, relative to
     /// [`World::scenery_origin`], or `None` if there are none.
-    pub fn side_road_chunk_mesh(&self, id: ChunkId) -> Option<MeshData> {
-        let pieces = self.side_roads.by_chunk.get(&id)?;
+    pub fn road_chunk_mesh(&self, id: ChunkId) -> Option<MeshData> {
+        let pieces = self.roads.by_chunk.get(&id)?;
         let origin = self.scenery_origin(id);
         let mut mesh = MeshData::default();
         for &(road, piece) in pieces {
-            let road = &self.side_roads.roads[road as usize];
+            let road = &self.roads.roads[road as usize];
             let piece = piece as usize;
             let color = if road.paved { PAVED } else { UNPAVED };
             // The two edges at each end of the piece, each on the ground
@@ -281,17 +273,10 @@ impl World {
                     } else {
                         self.ground_height_m(east_m, north_m)
                     };
-                    // Under the route's surface and right beside it, stay
-                    // well below that surface.
-                    let at_route = self
-                        .road
-                        .nearest_within([east_m, north_m], self.settings.road_width_m / 2.0 + 1.0)
-                        .is_some();
-                    let lift = if at_route { LIFT_AT_ROUTE_M } else { LIFT_M };
                     corners[end * 2 + edge] = WorldPoint {
                         east_m,
                         north_m,
-                        up_m: up_m + lift,
+                        up_m: up_m + LIFT_M,
                     }
                     .relative_to(origin);
                 }
@@ -310,7 +295,7 @@ impl World {
     /// The height of a bridge at one of its points: straight from the
     /// ground at one end to the ground at the other, and never under the
     /// ground.
-    fn bridge_height_m(&self, road: &SideRoad, point: [f64; 2]) -> f64 {
+    fn bridge_height_m(&self, road: &Road, point: [f64; 2]) -> f64 {
         let ground = |point: [f64; 2]| self.ground_height_m(point[0], point[1]);
         let (first, last) = (road.points[0], road.points[road.points.len() - 1]);
         let span = (last[0] - first[0]).hypot(last[1] - first[1]).max(1e-9);
@@ -370,7 +355,7 @@ mod tests {
         for y in -5..5 {
             for x in -5..5 {
                 let id = ChunkId { x, y };
-                let Some(mesh) = world.side_road_chunk_mesh(id) else {
+                let Some(mesh) = world.road_chunk_mesh(id) else {
                     continue;
                 };
                 let origin = world.scenery_origin(id);
@@ -411,8 +396,8 @@ mod tests {
                 ),
             ]
         });
-        assert!(world.has_side_roads());
-        assert_eq!(world.side_road_count(), 2);
+        assert!(world.has_roads());
+        assert_eq!(world.road_count(), 2);
         let all = vertices(&world);
         // 50 pieces of 8 m each (or 51), four vertices a piece.
         assert!((400..=410).contains(&all.len()), "{} vertices", all.len());
@@ -468,17 +453,18 @@ mod tests {
     }
 
     #[test]
-    fn the_route_itself_in_the_map_data_is_left_out() {
+    fn the_road_being_ridden_is_drawn_from_the_map_data_like_any_other() {
         let world = world_with(|projection| {
             vec![
-                // The same road as the route, 3 m to one side.
+                // The road the route follows, as the map has it: 3 m to
+                // one side of the rider's line.
                 road(
                     projection,
                     1,
                     RoadClass::Secondary,
                     &[[3.0, -900.0], [3.0, 900.0]],
                 ),
-                // A road that crosses the route.
+                // A road that crosses it.
                 road(
                     projection,
                     2,
@@ -488,74 +474,64 @@ mod tests {
             ]
         });
         let all = vertices(&world);
-        // Nothing of the first road; all of the second, right across the
-        // route.
-        assert!(!all.is_empty());
-        for (position, _) in &all {
-            assert!((position[1] - 100.0).abs() < 3.0, "{position:?}");
-        }
+        // The first road is there from end to end, 7 m wide, lying on the
+        // ground that is levelled beside the rider's line: just under the
+        // height the route file gives, which is 100 m.
+        let along: Vec<&([f64; 3], [f32; 4])> = all
+            .iter()
+            .filter(|(position, _)| (position[1] - 100.0).abs() > 10.0)
+            .collect();
         let reach = |sign: f64| {
-            all.iter()
-                .map(|(position, _)| position[0] * sign)
+            along
+                .iter()
+                .map(|(position, _)| position[1] * sign)
                 .fold(f64::MIN, f64::max)
         };
-        assert!(reach(1.0) > 199.0 && reach(-1.0) > 199.0);
-        let mut east: Vec<f64> = all.iter().map(|(position, _)| position[0]).collect();
+        assert!(reach(1.0) > 899.0 && reach(-1.0) > 899.0);
+        for (position, _) in &along {
+            assert!(
+                ((position[0] - 3.0).abs() - 3.5).abs() < 0.01,
+                "{position:?}"
+            );
+            let expected = 100.0 - world.settings().road_clearance_m + LIFT_M;
+            assert!((position[2] - expected).abs() < 0.01, "{position:?}");
+        }
+        // The crossing road runs right through, at the same height where
+        // the two meet.
+        let mut east: Vec<f64> = all
+            .iter()
+            .filter(|(position, _)| (position[1] - 100.0).abs() < 3.0)
+            .map(|(position, _)| position[0])
+            .collect();
         east.sort_by(f64::total_cmp);
+        assert!(east[0] < -199.0 && east[east.len() - 1] > 199.0);
         assert!(
             east.windows(2)
                 .all(|pair| pair[1] - pair[0] <= STEP_M + 0.01)
         );
-        // Under the route it lies lower than elsewhere, below the route's
-        // surface, which is at 100 m.
-        for (position, _) in &all {
-            if position[0].abs() < 3.0 {
-                assert!(position[2] < 100.0 - 0.05, "{position:?}");
-            }
-        }
     }
 
     #[test]
-    fn a_road_that_ends_beside_the_route_is_carried_on_to_it() {
+    fn points_on_and_beside_a_road_are_found() {
         let world = world_with(|projection| {
-            vec![
-                // Ends 9 m short of the route's centre line, as a road
-                // does when the map's copy of the route is off to one
-                // side.
-                road(
-                    projection,
-                    1,
-                    RoadClass::Minor,
-                    &[[200.0, 100.0], [9.0, 100.0]],
-                ),
-                // Begins 12 m beyond it, on the other side.
-                road(
-                    projection,
-                    2,
-                    RoadClass::Minor,
-                    &[[-12.0, 300.0], [-200.0, 300.0]],
-                ),
-                // Ends too far away to be joining the route.
-                road(
-                    projection,
-                    3,
-                    RoadClass::Minor,
-                    &[[200.0, 500.0], [40.0, 500.0]],
-                ),
-            ]
+            vec![road(
+                projection,
+                1,
+                RoadClass::Primary,
+                &[[100.0, 300.0], [500.0, 300.0]],
+            )]
         });
-        let all = vertices(&world);
-        let nearest = |north: f64| {
-            all.iter()
-                .filter(|(position, _)| (position[1] - north).abs() < 10.0)
-                .map(|(position, _)| position[0].abs())
-                .fold(f64::MAX, f64::min)
-        };
-        // The first two reach the centre line (their last piece ends on a
-        // sample of the route, 5 m apart at most); the third does not.
-        assert!(nearest(100.0) < 1.0, "{}", nearest(100.0));
-        assert!(nearest(300.0) < 1.0, "{}", nearest(300.0));
-        assert!((nearest(500.0) - 40.0).abs() < 0.01);
+        let roads = &world.roads;
+        // 8 m wide: 4 m either side of the centre line.
+        assert!(roads.covers([300.0, 300.0], 0.0));
+        assert!(roads.covers([300.0, 303.9], 0.0));
+        assert!(!roads.covers([300.0, 304.1], 0.0));
+        assert!(roads.covers([300.0, 305.9], 2.0));
+        assert!(!roads.covers([300.0, 306.1], 2.0));
+        // Beyond its ends it is not there.
+        assert!(!roads.covers([90.0, 300.0], 0.0));
+        assert!(roads.covers([97.0, 300.0], 0.0));
+        assert!(!roads.covers([300.0, 500.0], 30.0));
     }
 
     #[test]
@@ -593,7 +569,7 @@ mod tests {
     fn a_world_without_other_roads_has_none() {
         let route = straight_route(2000.0, 0.0);
         let world = world(&route, flat_terrain(100.0));
-        assert!(!world.has_side_roads());
-        assert!(world.side_road_chunk_mesh(ChunkId { x: 0, y: 0 }).is_none());
+        assert!(!world.has_roads());
+        assert!(world.road_chunk_mesh(ChunkId { x: 0, y: 0 }).is_none());
     }
 }
