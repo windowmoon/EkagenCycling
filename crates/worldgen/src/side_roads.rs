@@ -6,7 +6,10 @@
 //!
 //! The road being ridden is drawn from the route file, and the map data
 //! has the same road a few metres to one side (spec 5.4). So pieces of
-//! road that run along the route, right next to it, are left out.
+//! road that run along the route, right next to it, are left out. For the
+//! same reason a road that joins the route ends a few metres short of
+//! where the route is drawn, or beyond it: such a road is carried on to
+//! the route's centre line.
 
 use std::collections::BTreeMap;
 
@@ -23,9 +26,20 @@ const STEP_M: f64 = 8.0;
 /// How far above the ground the surface lies, in metres: enough not to
 /// flicker against the terrain, which is drawn from a coarser grid.
 const LIFT_M: f64 = 0.12;
-/// A piece of road whose ends are both this close to the centre line of
-/// the route is the route itself in the map data, and is left out. Metres.
+/// A piece of road that runs along the route with both its ends this
+/// close to the route's centre line is the route itself in the map data,
+/// and is left out. Metres.
 const SAME_ROAD_M: f64 = 8.0;
+/// How nearly a piece must run along the route to be taken for it: the
+/// cosine of the angle between them.
+const SAME_ROAD_COSINE: f64 = 0.7;
+/// A road that ends this close to the route's centre line joins the
+/// route, and is carried on to the centre line. Metres.
+const JOIN_M: f64 = 20.0;
+/// How far above the ground the surface lies under and right beside the
+/// route, in metres: lower than elsewhere, to stay clear of the route's
+/// own surface.
+const LIFT_AT_ROUTE_M: f64 = 0.03;
 
 /// Colours, in linear RGB.
 const PAVED: [f32; 4] = [0.07, 0.07, 0.075, 1.0];
@@ -94,6 +108,30 @@ impl SideRoads {
                     [local.east_m, local.north_m]
                 })
                 .collect();
+            if corners.len() < 2 {
+                continue;
+            }
+            // Carry a road that ends beside the route on to its centre
+            // line: `end` is the end, `inner` the corner before it. A road
+            // that runs along the route there is the route itself, and is
+            // not joined to it.
+            let joined = |end: [f64; 2], inner: [f64; 2]| -> Option<[f64; 2]> {
+                let (sample, distance_m) = route.nearest_sample_within(end, JOIN_M)?;
+                let length = (end[0] - inner[0]).hypot(end[1] - inner[1]).max(1e-9);
+                let along = route.direction_at(sample);
+                let cosine =
+                    ((end[0] - inner[0]) * along[0] + (end[1] - inner[1]) * along[1]) / length;
+                (distance_m > 0.5 && cosine.abs() < SAME_ROAD_COSINE)
+                    .then(|| route.points()[sample])
+            };
+            let mut corners = corners;
+            if let Some(on_route) = joined(corners[0], corners[1]) {
+                corners.insert(0, on_route);
+            }
+            let last = corners.len() - 1;
+            if let Some(on_route) = joined(corners[last], corners[last - 1]) {
+                corners.push(on_route);
+            }
             let points = resample(&corners);
             if points.len() < 2 {
                 continue;
@@ -105,10 +143,24 @@ impl SideRoads {
                 .unwrap_or_else(|| default_width_m(class));
             let sides = sides_of(&points);
             let index = side_roads.roads.len() as u32;
-            let beside_route = |point: [f64; 2]| route.nearest_within(point, SAME_ROAD_M).is_some();
+            // Whether a piece is the route itself in the map data: right
+            // beside the route and running along it. A road that crosses
+            // or joins the route is beside it too, but runs across it.
+            let is_the_route = |a: [f64; 2], b: [f64; 2]| {
+                let (Some((sample, _)), Some(_)) = (
+                    route.nearest_sample_within(a, SAME_ROAD_M),
+                    route.nearest_sample_within(b, SAME_ROAD_M),
+                ) else {
+                    return false;
+                };
+                let length = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+                let along = route.direction_at(sample);
+                let cosine = ((b[0] - a[0]) * along[0] + (b[1] - a[1]) * along[1]) / length;
+                cosine.abs() >= SAME_ROAD_COSINE
+            };
             let mut any = false;
             for piece in 0..points.len() - 1 {
-                if beside_route(points[piece]) && beside_route(points[piece + 1]) {
+                if is_the_route(points[piece], points[piece + 1]) {
                     continue;
                 }
                 let chunk = ChunkId {
@@ -229,10 +281,17 @@ impl World {
                     } else {
                         self.ground_height_m(east_m, north_m)
                     };
+                    // Under the route's surface and right beside it, stay
+                    // well below that surface.
+                    let at_route = self
+                        .road
+                        .nearest_within([east_m, north_m], self.settings.road_width_m / 2.0 + 1.0)
+                        .is_some();
+                    let lift = if at_route { LIFT_AT_ROUTE_M } else { LIFT_M };
                     corners[end * 2 + edge] = WorldPoint {
                         east_m,
                         north_m,
-                        up_m: up_m + LIFT_M,
+                        up_m: up_m + lift,
                     }
                     .relative_to(origin);
                 }
@@ -429,8 +488,8 @@ mod tests {
             ]
         });
         let all = vertices(&world);
-        // Nothing of the first road; all of the second but the piece right
-        // on the route.
+        // Nothing of the first road; all of the second, right across the
+        // route.
         assert!(!all.is_empty());
         for (position, _) in &all {
             assert!((position[1] - 100.0).abs() < 3.0, "{position:?}");
@@ -441,12 +500,62 @@ mod tests {
                 .fold(f64::MIN, f64::max)
         };
         assert!(reach(1.0) > 199.0 && reach(-1.0) > 199.0);
-        // It comes right up to the route from both sides.
-        let nearest = all
-            .iter()
-            .map(|(position, _)| position[0].abs())
-            .fold(f64::MAX, f64::min);
-        assert!(nearest <= SAME_ROAD_M + STEP_M, "{nearest}");
+        let mut east: Vec<f64> = all.iter().map(|(position, _)| position[0]).collect();
+        east.sort_by(f64::total_cmp);
+        assert!(
+            east.windows(2)
+                .all(|pair| pair[1] - pair[0] <= STEP_M + 0.01)
+        );
+        // Under the route it lies lower than elsewhere, below the route's
+        // surface, which is at 100 m.
+        for (position, _) in &all {
+            if position[0].abs() < 3.0 {
+                assert!(position[2] < 100.0 - 0.05, "{position:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_road_that_ends_beside_the_route_is_carried_on_to_it() {
+        let world = world_with(|projection| {
+            vec![
+                // Ends 9 m short of the route's centre line, as a road
+                // does when the map's copy of the route is off to one
+                // side.
+                road(
+                    projection,
+                    1,
+                    RoadClass::Minor,
+                    &[[200.0, 100.0], [9.0, 100.0]],
+                ),
+                // Begins 12 m beyond it, on the other side.
+                road(
+                    projection,
+                    2,
+                    RoadClass::Minor,
+                    &[[-12.0, 300.0], [-200.0, 300.0]],
+                ),
+                // Ends too far away to be joining the route.
+                road(
+                    projection,
+                    3,
+                    RoadClass::Minor,
+                    &[[200.0, 500.0], [40.0, 500.0]],
+                ),
+            ]
+        });
+        let all = vertices(&world);
+        let nearest = |north: f64| {
+            all.iter()
+                .filter(|(position, _)| (position[1] - north).abs() < 10.0)
+                .map(|(position, _)| position[0].abs())
+                .fold(f64::MAX, f64::min)
+        };
+        // The first two reach the centre line (their last piece ends on a
+        // sample of the route, 5 m apart at most); the third does not.
+        assert!(nearest(100.0) < 1.0, "{}", nearest(100.0));
+        assert!(nearest(300.0) < 1.0, "{}", nearest(300.0));
+        assert!((nearest(500.0) - 40.0).abs() < 0.01);
     }
 
     #[test]
