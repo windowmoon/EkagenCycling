@@ -35,6 +35,7 @@
 //! trainer does.
 
 mod buildings;
+mod drape;
 mod hash;
 mod landcover;
 mod mesh;

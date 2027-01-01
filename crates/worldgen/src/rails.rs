@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use ekagen_geo::LocalProjection;
 use ekagen_osm_extract::{LineKind, MapData};
 
+use crate::drape::Surface;
 use crate::hash::{hash, unit};
 use crate::mesh::MeshData;
 use crate::props::{PropKind, PropPlacement};
@@ -519,8 +520,9 @@ impl World {
 
     /// The height of the top of the bed of ballast of a line at one of its
     /// points.
-    fn bed_height_m(&self, line: &RailLine, point: [f64; 2]) -> f64 {
-        let ground = |point: [f64; 2]| self.ground_height_m(point[0], point[1]);
+    fn bed_height_m(&self, surface: &mut Surface, line: &RailLine, point: [f64; 2]) -> f64 {
+        // The ground as it is drawn, so that the track sits on it.
+        let mut ground = |point: [f64; 2]| surface.height_m(point[0], point[1]);
         if !line.bridge {
             return ground(point) + BED_HEIGHT_M;
         }
@@ -539,6 +541,7 @@ impl World {
         let pieces = self.rails.track_by_chunk.get(&id)?;
         let origin = self.scenery_origin(id);
         let mut mesh = MeshData::default();
+        let mut surface = Surface::new(self);
         for &(line, piece) in pieces {
             let line = &self.rails.lines[line as usize];
             let (a, b) = (line.points[piece as usize], line.points[piece as usize + 1]);
@@ -548,7 +551,10 @@ impl World {
             }
             // To the right of the direction of travel.
             let side = [(b[1] - a[1]) / length, -(b[0] - a[0]) / length];
-            let heights = [self.bed_height_m(line, a), self.bed_height_m(line, b)];
+            let heights = [
+                self.bed_height_m(&mut surface, line, a),
+                self.bed_height_m(&mut surface, line, b),
+            ];
             let at = |end: usize, across_m: f64, up_m: f64| {
                 let point = [a, b][end];
                 WorldPoint {
@@ -611,13 +617,14 @@ impl World {
         let Some(cars) = self.rails.cars_by_chunk.get(&id) else {
             return Vec::new();
         };
+        let mut surface = Surface::new(self);
         cars.iter()
             .map(|car| {
                 let line = &self.rails.lines[car.line as usize];
                 let place = WorldPoint {
                     east_m: car.position[0],
                     north_m: car.position[1],
-                    up_m: self.bed_height_m(line, car.position) + RAIL_HEIGHT_M,
+                    up_m: self.bed_height_m(&mut surface, line, car.position) + RAIL_HEIGHT_M,
                 };
                 PropPlacement {
                     kind: car.kind,

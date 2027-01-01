@@ -1,8 +1,9 @@
 //! The roads.
 //!
 //! Every road of the map data is drawn, the one being ridden among them,
-//! as a flat ribbon laid on the ground, as wide as its kind says. Tunnels
-//! are left out; a bridge runs straight from one end to the other.
+//! as a ribbon as wide as its kind says, laid on the ground exactly as the
+//! ground is drawn (see `drape`). Tunnels are left out; a bridge runs
+//! straight from one end to the other.
 //!
 //! The route file is not used for drawing roads at all (spec D-61): it
 //! says where the rider goes, and how high. The ground next to the
@@ -15,6 +16,7 @@ use std::collections::BTreeMap;
 use ekagen_geo::LocalProjection;
 use ekagen_osm_extract::{LineKind, MapData, RoadClass};
 
+use crate::drape::Surface;
 use crate::mesh::MeshData;
 use crate::terrain::ChunkId;
 use crate::world::{World, WorldPoint};
@@ -315,35 +317,56 @@ impl World {
         let pieces = self.roads.by_chunk.get(&id)?;
         let origin = self.scenery_origin(id);
         let mut mesh = MeshData::default();
+        let mut surface = Surface::new(self);
         for &(road, piece) in pieces {
             let road = &self.roads.roads[road as usize];
             let piece = piece as usize;
             let color = if road.paved { PAVED } else { UNPAVED };
-            // The two edges at each end of the piece, each on the ground
-            // under it, so that the road lies across a slope.
-            let mut corners = [[0.0f32; 3]; 4];
+            // The two edges at each end of the piece: left and right at
+            // the start, then at the end.
+            let mut edges = [[0.0f64; 2]; 4];
             for (end, index) in [piece, piece + 1].into_iter().enumerate() {
                 let (point, side) = (road.points[index], road.sides[index]);
                 for (edge, sign) in [-1.0, 1.0].into_iter().enumerate() {
-                    let east_m = point[0] + side[0] * road.half_width_m * sign;
-                    let north_m = point[1] + side[1] * road.half_width_m * sign;
-                    let up_m = if road.bridge {
-                        self.bridge_height_m(road, point)
-                    } else {
-                        self.ground_height_m(east_m, north_m)
-                    };
-                    corners[end * 2 + edge] = WorldPoint {
-                        east_m,
-                        north_m,
-                        up_m: up_m + lift_m(road.rank),
-                    }
-                    .relative_to(origin);
+                    edges[end * 2 + edge] = [
+                        point[0] + side[0] * road.half_width_m * sign,
+                        point[1] + side[1] * road.half_width_m * sign,
+                    ];
                 }
             }
-            // Left and right at the start, then at the end.
-            let [left_a, right_a, left_b, right_b] = corners;
-            let first = [left_a, right_a, right_b, left_b]
-                .map(|corner| mesh.push_vertex(corner, [0.0, 1.0, 0.0], color))[0];
+            let [left_a, right_a, left_b, right_b] = edges;
+            if !road.bridge {
+                // Laid on the ground exactly as the ground is drawn, so
+                // that no part of the road floats or sinks.
+                surface.lay(
+                    &mut mesh,
+                    &[left_a, right_a, right_b, left_b],
+                    lift_m(road.rank),
+                    origin,
+                    color,
+                );
+                continue;
+            }
+            // A bridge is a flat strip from one end to the other.
+            let heights = [
+                self.bridge_height_m(road, road.points[piece]),
+                self.bridge_height_m(road, road.points[piece + 1]),
+            ];
+            let corner = |edge: [f64; 2], end: usize| {
+                WorldPoint {
+                    east_m: edge[0],
+                    north_m: edge[1],
+                    up_m: heights[end] + lift_m(road.rank),
+                }
+                .relative_to(origin)
+            };
+            let first = [
+                corner(left_a, 0),
+                corner(right_a, 0),
+                corner(right_b, 1),
+                corner(left_b, 1),
+            ]
+            .map(|corner| mesh.push_vertex(corner, [0.0, 1.0, 0.0], color))[0];
             // Left, right, then on along the road: counter-clockwise seen
             // from above.
             mesh.push_quad(first, first + 1, first + 2, first + 3);
@@ -458,8 +481,8 @@ mod tests {
         assert!(world.has_roads());
         assert_eq!(world.road_count(), 2);
         let all = vertices(&world);
-        // 50 pieces of 8 m each (or 51), four vertices a piece.
-        assert!((400..=410).contains(&all.len()), "{} vertices", all.len());
+        // 50 pieces of 8 m each, cut further along the grid of the ground.
+        assert!(all.len() >= 400, "{} vertices", all.len());
         for (position, color) in &all {
             let ground = world.ground_height_m(position[0], position[1]);
             // The primary road lies higher than the track.
@@ -472,13 +495,22 @@ mod tests {
             assert!((100.0 - 0.01..=500.0 + 0.01).contains(&position[0]));
             // The primary road is 8 m wide and paved; the track 3 m, not.
             if (position[1] - 300.0).abs() < 10.0 {
-                assert!(((position[1] - 300.0).abs() - 4.0).abs() < 0.01);
+                assert!((position[1] - 300.0).abs() <= 4.0 + 0.01);
                 assert_eq!(*color, PAVED);
             } else {
-                assert!(((position[1] - 500.0).abs() - 1.5).abs() < 0.01);
+                assert!((position[1] - 500.0).abs() <= 1.5 + 0.01);
                 assert_eq!(*color, UNPAVED);
             }
         }
+        // Both roads are as wide as that: their edges are there.
+        let widest = |north: f64| {
+            all.iter()
+                .map(|(position, _)| (position[1] - north).abs())
+                .filter(|across| *across < 10.0)
+                .fold(0.0, f64::max)
+        };
+        assert!((widest(300.0) - 4.0).abs() < 0.01);
+        assert!((widest(500.0) - 1.5).abs() < 0.01);
     }
 
     #[test]
@@ -510,10 +542,7 @@ mod tests {
         let all = vertices(&world);
         assert!(!all.is_empty());
         for (position, _) in &all {
-            assert!(
-                ((position[1] - 300.0).abs() - 6.0).abs() < 0.01,
-                "{position:?}"
-            );
+            assert!((position[1] - 300.0).abs() <= 6.0 + 0.01, "{position:?}");
         }
     }
 
@@ -554,10 +583,7 @@ mod tests {
         };
         assert!(reach(1.0) > 899.0 && reach(-1.0) > 899.0);
         for (position, _) in &along {
-            assert!(
-                ((position[0] - 3.0).abs() - 3.5).abs() < 0.01,
-                "{position:?}"
-            );
+            assert!((position[0] - 3.0).abs() <= 3.5 + 0.01, "{position:?}");
             let expected =
                 100.0 - world.settings().road_clearance_m + lift_m(rank(RoadClass::Secondary));
             assert!((position[2] - expected).abs() < 0.01, "{position:?}");
@@ -693,25 +719,28 @@ mod tests {
                 &[[100.0, 300.0], [200.0, 300.0], [200.0, 400.0]],
             )]
         });
-        // At the corner the two pieces share their edge: no vertex lies
-        // alone there.
-        let all = vertices(&world);
-        let at_corner: Vec<&([f64; 3], [f32; 4])> = all
-            .iter()
-            .filter(|(position, _)| {
-                (position[0] - 200.0).abs() < 6.0 && (position[1] - 300.0).abs() < 6.0
-            })
-            .collect();
-        assert_eq!(at_corner.len(), 4);
-        for (position, _) in &at_corner {
-            let twins = at_corner
-                .iter()
-                .filter(|(other, _)| {
-                    (other[0] - position[0]).abs() < 1e-3 && (other[1] - position[1]).abs() < 1e-3
-                })
-                .count();
-            assert_eq!(twins, 2);
+        // Round the corner the pieces neither overlap nor leave a gap: the
+        // road covers its length times its width, two legs of 100 m, 8 m
+        // wide, less a little where the joint is narrower than a true
+        // mitre.
+        let mut area = 0.0f64;
+        for y in -5..5 {
+            for x in -5..5 {
+                if let Some(mesh) = world.road_chunk_mesh(ChunkId { x, y }) {
+                    area += mesh
+                        .face_normals()
+                        .map(|normal| f64::from(normal[1]) / 2.0)
+                        .sum::<f64>();
+                }
+            }
         }
+        assert!((1570.0..=1600.5).contains(&area), "{area} m²");
+        // The outer edge of the joint is there, out along the diagonal.
+        let reach = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let all = vertices(&world);
+        assert!(all.iter().any(|(position, _)| {
+            (position[0] - 200.0 - reach).abs() < 0.01 && (position[1] - 300.0 + reach).abs() < 0.01
+        }));
     }
 
     #[test]
