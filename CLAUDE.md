@@ -38,7 +38,7 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - `MapData` の型や抽出の内容を変えたら、`osm_extract::FORMAT_VERSION` を上げる(保存済みのファイルが切り出し直される)。`worldgen::hash` の計算は変えない(同じ種から同じ世界にならなくなる)。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない(FIT は `make_fit.py` が生成する)。
 
-- `ekagencycling.md`: 仕様書(版0.57)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.58)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 
@@ -58,7 +58,7 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
   - 配布物: CI の実行ページの URL、成果物の名前(`ekagencycling-windows`)、中の zip の名前(`ekagencycling-<版>-dev.<コミットの先頭12桁>-windows-x86_64.zip`)。
   - 実行コマンド: 展開したフォルダーで打つ形で、オプションまで書く(例: `.\ekagencycling.exe --no-vsync --playback 30 "<GPXのパス>"`)。ルートファイルの場所は開発者しか知らないので、そこだけ置き換えてもらう。置き換える箇所は `<GPXのパス>` のように、そのまま打つと誤りだと分かる書き方にする(`C:\path\to\route.gpx` のような本物らしい例は、そのまま実行されてしまう)。市街地など、ルートの途中を見てもらうときは `--start-km <距離>` を使う。走行再生中は、上下の矢印キーの長押しで加速・減速(上限 500 km/h)、PageUp・PageDown で 1 km 先・手前へ移動できる。
   - ログ: Windows は `%LOCALAPPDATA%\EkagenCycling\logs\ekagencycling.log`(1つ前の起動の分は `ekagencycling.previous.log`)。macOS は `~/Library/Application Support/EkagenCycling/logs/`、Linux は `~/.local/share/EkagenCycling/logs/`。探してほしい行は、文字列をそのまま示し、検索のコマンドも付ける(例: `Select-String -Path "$env:LOCALAPPDATA\EkagenCycling\logs\ekagencycling.log" -Pattern "tree models"`)。
-  - 画面のどこを見るか、キー操作(F1、F2、F3 で描画距離。F5、F6、F7 で樹木を模型で描く距離。F9 で建物、F10 で樹木の表示の切り替え)も具体的に書く。速度は、目測ではなく、ログの `frame rate:` の行(10秒ごと)で比べる。
+  - 画面のどこを見るか、キー操作(F1、F2、F3 で描画距離。F5、F6、F7 で樹木を模型で描く距離。F9 で建物、F10 で樹木の表示の切り替え。W・A・S・D で視線を上下左右に向け、R で正面に戻す)も具体的に書く。速度は、目測ではなく、ログの `frame rate:` の行(10秒ごと)で比べる。
 - 仕様を変えたら、版を上げて変更履歴に1行足す。決定は D-xx、未決は Q-xx として記録する。
 - 決まっていないことは、暫定方針で進めて後から差し替えられる作りにし、何を仮に決めたかを報告する。根幹に関わるものだけ、着手前に尋ねる。
 - 実機での結果や測定値は、開発者が言ったとおりに仕様書 12章へ記録する。見ていないものを「確認済み」と書かない。

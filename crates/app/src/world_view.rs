@@ -88,6 +88,7 @@ impl Plugin for WorldViewPlugin {
             .init_resource::<TreeModelRange>()
             .init_resource::<BuildingModelSet>()
             .init_resource::<Layers>()
+            .init_resource::<LookOffset>()
             .init_resource::<PropModelSet>()
             .init_resource::<FrameStats>()
             .add_systems(Startup, spawn_camera_and_light)
@@ -99,6 +100,7 @@ impl Plugin for WorldViewPlugin {
                     change_tree_model_range,
                     request_chunks,
                     receive_chunks,
+                    turn_the_view,
                     place_everything,
                     switch_layers,
                     note_slow_frames,
@@ -200,6 +202,63 @@ fn model_index(kind: PropKind, variant: u32, count: usize) -> Option<usize> {
         PropKind::Railcar if count >= 2 => (set % (count / 2)) * 2 + (variant % 2) as usize,
         _ => variant as usize % count,
     })
+}
+
+/// How far the rider's gaze is turned away from the road ahead, in
+/// radians: `yaw` to the left, `pitch` upwards. W, A, S and D turn it, to
+/// look at what stands beside the road; R looks ahead again.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
+pub struct LookOffset {
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+/// How fast the keys turn the view, in radians per second.
+const LOOK_RATE: f32 = 1.2;
+/// How far up or down the view may point, in radians from level.
+const LOOK_PITCH_LIMIT: f32 = 1.45;
+
+/// The gaze after the keys have had their say: `left` and `up` are 1, 0
+/// or -1 for the keys held, `dt_s` the time since the last frame.
+fn look_after(look: LookOffset, left: f32, up: f32, dt_s: f32) -> LookOffset {
+    let step = LOOK_RATE * dt_s.clamp(0.0, 0.25);
+    let turn = std::f32::consts::TAU;
+    LookOffset {
+        // All the way round and on: keep the angle within one turn.
+        yaw: (look.yaw + left * step).rem_euclid(turn),
+        pitch: (look.pitch + up * step).clamp(-2.0 * LOOK_PITCH_LIMIT, 2.0 * LOOK_PITCH_LIMIT),
+    }
+}
+
+/// The camera's rotation when looking along `direction`, turned by
+/// `look`. The view never points more than [`LOOK_PITCH_LIMIT`] from
+/// level, so it cannot tip over backwards.
+fn look_rotation(direction: Vec3, look: LookOffset) -> Quat {
+    let direction = direction.normalize_or(Vec3::NEG_Z);
+    // The camera looks along -z; a positive yaw turns it to the left.
+    let yaw = (-direction.x).atan2(-direction.z) + look.yaw;
+    let pitch = (direction.y.clamp(-1.0, 1.0).asin() + look.pitch)
+        .clamp(-LOOK_PITCH_LIMIT, LOOK_PITCH_LIMIT);
+    Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0)
+}
+
+/// W and S turn the view up and down, A and D left and right; R looks
+/// ahead again.
+fn turn_the_view(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time<Real>>,
+    mut look: ResMut<LookOffset>,
+) {
+    if keys.just_pressed(KeyCode::KeyR) {
+        *look = LookOffset::default();
+        return;
+    }
+    let held = |key: KeyCode| f32::from(u8::from(keys.pressed(key)));
+    let left = held(KeyCode::KeyA) - held(KeyCode::KeyD);
+    let up = held(KeyCode::KeyW) - held(KeyCode::KeyS);
+    if left != 0.0 || up != 0.0 {
+        *look = look_after(*look, left, up, time.delta_secs());
+    }
 }
 
 /// Which kinds of things are drawn. Switching one off shows, on a test
@@ -1236,6 +1295,7 @@ fn receive_chunks(
 /// relative to it.
 fn place_everything(
     view: Option<Res<RideView>>,
+    look: Res<LookOffset>,
     mut cameras: Query<&mut Transform, With<Camera3d>>,
     mut anchored: Query<(&WorldAnchor, &mut Transform), (Without<Camera3d>, Without<Sea>)>,
     mut seas: Query<&mut Transform, (With<Sea>, Without<Camera3d>)>,
@@ -1267,7 +1327,7 @@ fn place_everything(
     }
     let direction = Vec3::from_array(target.relative_to(eye));
     for mut camera in &mut cameras {
-        *camera = Transform::default().looking_to(direction, Vec3::Y);
+        *camera = Transform::from_rotation(look_rotation(direction, *look));
     }
 
     for (anchor, mut transform) in &mut anchored {
@@ -2253,6 +2313,77 @@ mod tests {
         // Other kinds simply take one of their models.
         assert_eq!(model_index(PropKind::Wagon, 17, 14), Some(3));
         assert_eq!(model_index(PropKind::Boat, 5, 0), None);
+    }
+
+    #[test]
+    fn the_view_turns_with_the_keys() {
+        // Looking ahead is what it was without any turning.
+        let ahead = Vec3::new(0.3, 0.05, -1.0);
+        let plain = Transform::default().looking_to(ahead, Vec3::Y).rotation;
+        let turned = look_rotation(ahead, LookOffset::default());
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!((plain * axis - turned * axis).length() < 1e-5);
+        }
+
+        // A to the left, D to the right, W up, S down.
+        let forward = |look: LookOffset| look_rotation(Vec3::NEG_Z, look) * Vec3::NEG_Z;
+        let look = |left: f32, up: f32| look_after(LookOffset::default(), left, up, 0.1);
+        assert!(forward(look(1.0, 0.0)).x < -0.1);
+        assert!(forward(look(-1.0, 0.0)).x > 0.1);
+        assert!(forward(look(0.0, 1.0)).y > 0.1);
+        assert!(forward(look(0.0, -1.0)).y < -0.1);
+        // The horizon stays level whichever way the view is turned.
+        let right = look_rotation(ahead, look(1.0, 1.0)) * Vec3::X;
+        assert!(right.y.abs() < 1e-5);
+
+        // Turning goes all the way round; looking up stops short of
+        // straight up.
+        let mut all_round = LookOffset::default();
+        let mut straight_up = LookOffset::default();
+        for _ in 0..200 {
+            all_round = look_after(all_round, 1.0, 0.0, 0.1);
+            straight_up = look_after(straight_up, 0.0, 1.0, 0.1);
+        }
+        assert!((0.0..std::f32::consts::TAU).contains(&all_round.yaw));
+        let up = forward(straight_up);
+        assert!(up.y > 0.9 && up.y < 0.999, "{up}");
+        // One very slow frame is not a leap.
+        assert!(look_after(LookOffset::default(), 1.0, 0.0, 100.0).yaw <= LOOK_RATE * 0.25 + 1e-6);
+    }
+
+    #[test]
+    fn the_keys_turn_the_camera_and_r_looks_ahead_again() {
+        let mut app = test_app(test_world(), 500.0);
+        run_until_ready(&mut app);
+        let forward = |app: &mut App| {
+            let mut cameras = app
+                .world_mut()
+                .query_filtered::<&Transform, With<Camera3d>>();
+            *cameras.single(app.world()).unwrap().forward()
+        };
+        let ahead = forward(&mut app);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        // Real time has to pass for the view to turn.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.world().resource::<LookOffset>().yaw < 0.05 {
+            assert!(Instant::now() < deadline, "the view did not turn");
+            std::thread::sleep(Duration::from_millis(5));
+            app.update();
+        }
+        let turned = forward(&mut app);
+        // The road runs north (-z); left of that is west (-x).
+        assert!(turned.x < ahead.x - 0.02, "{ahead} then {turned}");
+
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::KeyA);
+        keys.clear();
+        keys.press(KeyCode::KeyR);
+        app.update();
+        assert_eq!(*app.world().resource::<LookOffset>(), LookOffset::default());
+        assert!((forward(&mut app) - ahead).length() < 1e-4);
     }
 
     #[test]

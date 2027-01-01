@@ -520,11 +520,12 @@ impl PanelData {
             match self.mode {
                 PanelMode::Simulated => {
                     "Keys: Up/Down power ±10 W, Right/Left ±50 W, 0 stop pedalling, \
-                     PageUp/PageDown cadence, Home/End heart rate"
+                     PageUp/PageDown cadence, Home/End heart rate, W/A/S/D look around, \
+                     R look ahead"
                 }
                 PanelMode::Playback { .. } => {
                     "Keys: Up/Down speed (hold to keep changing), Right/Left ±10 km/h, \
-                     PageUp/PageDown jump 1 km, Space pause"
+                     PageUp/PageDown jump 1 km, Space pause, W/A/S/D look around, R look ahead"
                 }
             }
             .to_owned(),
