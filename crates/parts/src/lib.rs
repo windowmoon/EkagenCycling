@@ -44,8 +44,16 @@ pub enum PartKind {
     Locomotive,
     /// A wagon or carriage pulled by a locomotive.
     Wagon,
-    /// A car of a train whose cars are all alike: an electric set, a tram.
+    /// The leading car of a set of railcars, with the driver's cab. Its
+    /// front faces +z.
+    RailcarHead,
+    /// A car of a set of railcars that follows the leading car. The two
+    /// that go with a leading car come right after it in the part set's
+    /// order of this kind: the set's first head goes with the first two
+    /// of these, the second head with the next two, and so on.
     Railcar,
+    /// A tram, which runs alone.
+    Tram,
 }
 
 /// The side of the model that is its front, in the axes of the glTF file

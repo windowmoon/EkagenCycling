@@ -250,6 +250,28 @@ fn resample(corners: &[[f64; 2]]) -> Vec<[f64; 2]> {
     points
 }
 
+/// What a train is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Makeup {
+    /// A locomotive pulling wagons or carriages.
+    Hauled,
+    /// A set of railcars: one leading car with a cab, and cars that
+    /// follow it.
+    Set,
+    /// A tram, alone.
+    Tram,
+}
+
+impl Makeup {
+    /// The fewest cars such a train can have.
+    fn least_cars(self) -> usize {
+        match self {
+            Self::Hauled | Self::Set => 2,
+            Self::Tram => 1,
+        }
+    }
+}
+
 /// A railway line of the map data, as far as joining lines goes.
 struct Way {
     /// Its index among the lines of the world.
@@ -353,16 +375,19 @@ fn trains_on(id: i64, points: &[([f64; 2], u32)], seed: u64, near_road: Option<u
 
     // Each train has a number within its stretch, for its random numbers.
     let random = |train: i64, salt: u64| unit(hash(seed, id, train, salt));
-    // Half the trains are a locomotive with wagons, half a set of railcars
-    // that are all the same model.
+    // What a train is made of, and how many cars it would like to have.
     let wanted = |train: i64| {
-        let freight = random(train, SALT_MAKEUP) < 0.5;
-        let count = if freight {
-            4 + (random(train, SALT_LENGTH) * 5.0) as usize
+        let makeup = random(train, SALT_MAKEUP);
+        if makeup < 0.45 {
+            (
+                Makeup::Hauled,
+                4 + (random(train, SALT_LENGTH) * 5.0) as usize,
+            )
+        } else if makeup < 0.9 {
+            (Makeup::Set, 2 + (random(train, SALT_LENGTH) * 4.0) as usize)
         } else {
-            2 + (random(train, SALT_LENGTH) * 4.0) as usize
-        };
-        (freight, count)
+            (Makeup::Tram, 1)
+        }
     };
     // As many cars as there is room for between two distances.
     let fitted = |count: usize, from: f64, to: f64| {
@@ -371,9 +396,11 @@ fn trains_on(id: i64, points: &[([f64; 2], u32)], seed: u64, near_road: Option<u
     };
 
     let mut cars = Vec::new();
-    let mut add = |train: i64, freight: bool, count: usize, start: f64| {
+    let mut add = |train: i64, makeup: Makeup, count: usize, start: f64| {
         let reversed = random(train, SALT_FACING) < 0.5;
-        let set_model = (hash(seed, id, train, SALT_MODEL) >> 32) as u32;
+        // One number for the whole train: the model of its locomotive, or
+        // its set of railcars.
+        let model = (hash(seed, id, train, SALT_MODEL) >> 33) as u32;
         for car in 0..count {
             let middle = start + (car as f64 + 0.5) * CAR_PITCH_M;
             // The piece of the stretch the middle of the car is on.
@@ -387,15 +414,18 @@ fn trains_on(id: i64, points: &[([f64; 2], u32)], seed: u64, near_road: Option<u
             // The locomotive leads: it is the first car in the direction
             // the train faces.
             let leads = if reversed { car == 0 } else { car == count - 1 };
-            let (kind, variant) = if !freight {
-                (PropKind::Railcar, set_model)
-            } else if leads {
-                (PropKind::Locomotive, set_model)
-            } else {
-                (
+            let (kind, variant) = match (makeup, leads) {
+                (Makeup::Hauled, true) => (PropKind::Locomotive, model),
+                // Each wagon is a model of its own.
+                (Makeup::Hauled, false) => (
                     PropKind::Wagon,
                     (hash(seed, id, train * 1000 + car as i64 + 1, SALT_MODEL) >> 32) as u32,
-                )
+                ),
+                // Only the leading car of a set has a cab. The others
+                // alternate between the set's two following cars.
+                (Makeup::Set, true) => (PropKind::RailcarHead, model * 2),
+                (Makeup::Set, false) => (PropKind::Railcar, model * 2 + (car % 2) as u32),
+                (Makeup::Tram, _) => (PropKind::Tram, model),
             };
             cars.push(Car {
                 line: points[piece - 1].1,
@@ -414,24 +444,25 @@ fn trains_on(id: i64, points: &[([f64; 2], u32)], seed: u64, near_road: Option<u
     if let Some(point) = near_road
         && random(0, SALT_TRAIN) < TRAIN_CHANCE_NEAR_ROAD
     {
-        let (freight, count) = wanted(0);
+        let (makeup, count) = wanted(0);
+        let least = makeup.least_cars();
         let gap = WAITING_GAP_M.0 + random(0, SALT_WHERE) * (WAITING_GAP_M.1 - WAITING_GAP_M.0);
         let before = fitted(count, first_start, along[point] - gap);
         let after = fitted(count, along[point] + gap, end);
         let prefer_before = random(0, SALT_SIDE) < 0.5;
         // The preferred side, unless the other has room for a longer train.
         let use_before = if prefer_before {
-            before >= 2 || after < 2
+            before >= least || after < least
         } else {
-            !(after >= 2 || before < 2)
+            !(after >= least || before < least)
         };
         let (count, start) = if use_before {
             (before, along[point] - gap - before as f64 * CAR_PITCH_M)
         } else {
             (after, along[point] + gap)
         };
-        if count >= 2 {
-            add(0, freight, count, start);
+        if count >= least {
+            add(0, makeup, count, start);
             waiting = Some((start, start + count as f64 * CAR_PITCH_M));
         }
     }
@@ -452,15 +483,15 @@ fn trains_on(id: i64, points: &[([f64; 2], u32)], seed: u64, near_road: Option<u
         if taken || random(train, SALT_TRAIN) >= TRAIN_CHANCE {
             continue;
         }
-        let (freight, count) = wanted(train);
+        let (makeup, count) = wanted(train);
         let count = fitted(count, from, to);
-        if count < 2 {
+        if count < makeup.least_cars() {
             continue;
         }
         let slack = to - from - count as f64 * CAR_PITCH_M;
         add(
             train,
-            freight,
+            makeup,
             count,
             from + random(train, SALT_WHERE) * slack,
         );
@@ -828,9 +859,9 @@ mod tests {
         }
         // About a fifth of the lines.
         assert!((20..65).contains(&trains.len()), "{} trains", trains.len());
-        let mut freight = 0;
+        let (mut freight, mut sets, mut trams) = (0, 0, 0);
         for train in trains.values() {
-            assert!((2..=8).contains(&train.len()), "{} cars", train.len());
+            assert!((1..=8).contains(&train.len()), "{} cars", train.len());
             let mut east: Vec<f64> = train.iter().map(|car| car.1[0]).collect();
             east.sort_by(f64::total_cmp);
             // On the line, clear of its ends, evenly coupled.
@@ -850,26 +881,44 @@ mod tests {
                 .iter()
                 .filter(|car| car.0 == PropKind::Locomotive)
                 .collect();
-            if train.iter().all(|car| car.0 == PropKind::Railcar) {
-                // A set: every car is the same model.
-                assert!(train.iter().all(|car| car.3 == train[0].3));
+            let facing_east = train[0].2.sin() > 0.0;
+            let lead = if facing_east {
+                east[east.len() - 1]
+            } else {
+                east[0]
+            };
+            if train.iter().all(|car| car.0 == PropKind::Tram) {
+                // A tram runs alone.
+                assert_eq!(train.len(), 1);
+                trams += 1;
+            } else if train.iter().any(|car| car.0 == PropKind::RailcarHead) {
+                sets += 1;
+                // A set: exactly one leading car, at the end the train
+                // faces, and every car of the same set.
+                let heads: Vec<_> = train
+                    .iter()
+                    .filter(|car| car.0 == PropKind::RailcarHead)
+                    .collect();
+                assert_eq!(heads.len(), 1);
+                assert!((heads[0].1[0] - lead).abs() < 0.01);
+                assert!(train.len() >= 2);
+                for car in train {
+                    assert!(matches!(car.0, PropKind::RailcarHead | PropKind::Railcar));
+                    assert_eq!(car.3 / 2, heads[0].3 / 2);
+                }
+                assert_eq!(heads[0].3 % 2, 0);
             } else {
                 freight += 1;
                 // One locomotive, at the end the train faces.
                 assert_eq!(locomotives.len(), 1);
-                let facing_east = train[0].2.sin() > 0.0;
-                let lead = if facing_east {
-                    east[east.len() - 1]
-                } else {
-                    east[0]
-                };
                 assert!((locomotives[0].1[0] - lead).abs() < 0.01);
                 assert!(train.iter().filter(|car| car.0 == PropKind::Wagon).count() >= 1);
             }
         }
+        // All three kinds of train turn up.
         assert!(
-            freight > 2 && freight < trains.len() - 2,
-            "{freight} freight trains"
+            freight > 2 && sets > 2 && trams > 0,
+            "{freight} hauled, {sets} sets, {trams} trams"
         );
 
         // The same seed gives the same trains; another seed gives others.
@@ -986,8 +1035,7 @@ mod tests {
         }
         assert!((70..98).contains(&trains.len()), "{} trains", trains.len());
         for train in trains.values_mut() {
-            // Longer than one piece, evenly coupled across the joints.
-            assert!(train.len() >= 2);
+            // Evenly coupled across the joints. (A tram is one car.)
             train.sort_by(f64::total_cmp);
             for pair in train.windows(2) {
                 assert!((pair[1] - pair[0] - CAR_PITCH_M).abs() < 0.01, "{pair:?}");

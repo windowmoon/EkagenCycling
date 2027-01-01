@@ -88,3 +88,26 @@ fn trees_are_small_models() {
         }
     }
 }
+
+/// Railcars come in sets: a leading car and the two cars that follow it.
+/// The application pairs them by position, so the order must hold.
+#[test]
+fn railcar_sets_are_in_step() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/parts/generic");
+    let set = PartSet::load(&directory.join("partset.ron")).unwrap();
+    let heads: Vec<&str> = set
+        .parts_of(PartKind::RailcarHead)
+        .map(|part| part.id.as_str())
+        .collect();
+    let followers: Vec<&str> = set
+        .parts_of(PartKind::Railcar)
+        .map(|part| part.id.as_str())
+        .collect();
+    assert_eq!(heads.len(), 6);
+    assert_eq!(followers.len(), heads.len() * 2);
+    for (index, head) in heads.iter().enumerate() {
+        let name = head.strip_suffix("-a").expect("a leading car is named -a");
+        assert_eq!(followers[index * 2], format!("{name}-b"));
+        assert_eq!(followers[index * 2 + 1], format!("{name}-c"));
+    }
+}

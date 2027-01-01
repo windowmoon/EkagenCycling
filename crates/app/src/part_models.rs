@@ -156,7 +156,9 @@ impl BuildingModels {
                 | PartKind::Ship
                 | PartKind::Locomotive
                 | PartKind::Wagon
-                | PartKind::Railcar => {
+                | PartKind::RailcarHead
+                | PartKind::Railcar
+                | PartKind::Tram => {
                     continue;
                 }
             };
@@ -239,7 +241,9 @@ impl PropModels {
                 PartKind::Ship => PropKind::Ship,
                 PartKind::Locomotive => PropKind::Locomotive,
                 PartKind::Wagon => PropKind::Wagon,
+                PartKind::RailcarHead => PropKind::RailcarHead,
                 PartKind::Railcar => PropKind::Railcar,
+                PartKind::Tram => PropKind::Tram,
                 _ => continue,
             };
             let mesh = set
@@ -431,12 +435,21 @@ mod tests {
         let models = test_support::bundled_props();
         assert_eq!(models.by_kind[&PropKind::Boat].len(), 25);
         assert_eq!(models.by_kind[&PropKind::Ship].len(), 8);
-        assert_eq!(models.by_kind[&PropKind::Locomotive].len(), 9);
+        assert_eq!(models.by_kind[&PropKind::Locomotive].len(), 6);
         assert_eq!(models.by_kind[&PropKind::Wagon].len(), 14);
-        assert_eq!(models.by_kind[&PropKind::Railcar].len(), 18);
+        // Six sets of railcars: a leading car and two that follow it.
+        assert_eq!(models.by_kind[&PropKind::RailcarHead].len(), 6);
+        assert_eq!(models.by_kind[&PropKind::Railcar].len(), 12);
+        assert_eq!(models.by_kind[&PropKind::Tram].len(), 3);
         // The cars of a train are a fixed distance apart, so every model
         // must be a little shorter than that.
-        for kind in [PropKind::Locomotive, PropKind::Wagon, PropKind::Railcar] {
+        for kind in [
+            PropKind::Locomotive,
+            PropKind::Wagon,
+            PropKind::RailcarHead,
+            PropKind::Railcar,
+            PropKind::Tram,
+        ] {
             for model in &models.by_kind[&kind] {
                 let (low, high) = model.mesh.bounds();
                 let length = high[2] - low[2];

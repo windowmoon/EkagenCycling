@@ -167,7 +167,7 @@ impl PropMeshes {
     /// its chunk.
     fn place(&self, prop: &PropPlacement) -> Option<(Handle<Mesh>, Transform)> {
         let models = self.by_kind.get(&prop.kind)?;
-        let (mesh, center) = models.get(prop.variant as usize % models.len().max(1))?;
+        let (mesh, center) = models.get(model_index(prop.kind, prop.variant, models.len())?)?;
         let rotation = Quat::from_rotation_y(prop.yaw);
         // Put the middle of the model's base, not its origin, on the spot.
         let translation =
@@ -181,6 +181,25 @@ impl PropMeshes {
             },
         ))
     }
+}
+
+/// Which of the `count` models of a kind a prop with this `variant` is
+/// drawn with, or `None` if there is none.
+///
+/// Railcars come in sets: a leading car and the two cars that follow it.
+/// The variant of a car of a set is twice the number of its set, plus
+/// which of the two following cars it is; the leading car of a set goes
+/// with the following cars at twice its position and the one after.
+fn model_index(kind: PropKind, variant: u32, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let set = (variant / 2) as usize;
+    Some(match kind {
+        PropKind::RailcarHead => set % count,
+        PropKind::Railcar if count >= 2 => (set % (count / 2)) * 2 + (variant % 2) as usize,
+        _ => variant as usize % count,
+    })
 }
 
 /// Which kinds of things are drawn. Switching one off shows, on a test
@@ -2213,6 +2232,27 @@ mod tests {
             .filter(|parent| app.world().get::<PropChunk>(parent.0).is_some())
             .count();
         assert_eq!(roads, chunks);
+    }
+
+    #[test]
+    fn the_cars_of_a_set_of_railcars_go_together() {
+        // Six leading cars and twelve following cars: set 4 is the fifth
+        // leading car and the ninth and tenth following cars.
+        assert_eq!(model_index(PropKind::RailcarHead, 8, 6), Some(4));
+        assert_eq!(model_index(PropKind::Railcar, 8, 12), Some(8));
+        assert_eq!(model_index(PropKind::Railcar, 9, 12), Some(9));
+        // Set numbers beyond the sets there are wrap round together.
+        for variant in (0..200u32).step_by(2) {
+            let head = model_index(PropKind::RailcarHead, variant, 6).unwrap();
+            for which in 0..2 {
+                let follower = model_index(PropKind::Railcar, variant + which, 12).unwrap();
+                assert_eq!(follower / 2, head);
+                assert_eq!(follower % 2, which as usize);
+            }
+        }
+        // Other kinds simply take one of their models.
+        assert_eq!(model_index(PropKind::Wagon, 17, 14), Some(3));
+        assert_eq!(model_index(PropKind::Boat, 5, 0), None);
     }
 
     #[test]

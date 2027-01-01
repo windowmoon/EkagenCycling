@@ -21,8 +21,15 @@ pub enum PropKind {
     Locomotive,
     /// A wagon or carriage pulled by a locomotive.
     Wagon,
-    /// A car of a train whose cars are all alike: an electric set, a tram.
+    /// The leading car of a set of railcars. Its `variant` is twice the
+    /// number of its set.
+    RailcarHead,
+    /// A car that follows the leading car of a set of railcars. Its
+    /// `variant` is twice the number of its set, plus which of the set's
+    /// two following cars it is.
     Railcar,
+    /// A tram, which runs alone.
+    Tram,
 }
 
 /// Where to draw one prop.
