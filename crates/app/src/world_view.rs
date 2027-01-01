@@ -83,6 +83,8 @@ impl Plugin for WorldViewPlugin {
             .init_resource::<TreeModelSet>()
             .init_resource::<TreeModelRange>()
             .init_resource::<BuildingModelSet>()
+            .init_resource::<Layers>()
+            .init_resource::<FrameStats>()
             .add_systems(Startup, spawn_camera_and_light)
             .add_systems(
                 Update,
@@ -93,7 +95,9 @@ impl Plugin for WorldViewPlugin {
                     request_chunks,
                     receive_chunks,
                     place_everything,
+                    switch_layers,
                     note_slow_frames,
+                    note_frame_rate,
                 )
                     .chain()
                     .after(RideSystems),
@@ -132,6 +136,34 @@ pub struct TreeModelSet(pub Option<Arc<TreeModels>>);
 /// with: placements refer to them by position.
 #[derive(Resource, Default)]
 pub struct BuildingModelSet(pub Option<Arc<BuildingModels>>);
+
+/// Which kinds of things are drawn. Switching one off shows, on a test
+/// machine, what it costs (F9: buildings, F10: trees).
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layers {
+    pub buildings: bool,
+    pub trees: bool,
+}
+
+impl Default for Layers {
+    fn default() -> Self {
+        Self {
+            buildings: true,
+            trees: true,
+        }
+    }
+}
+
+/// Frame times gathered for the periodic note in the log.
+#[derive(Resource, Default)]
+struct FrameStats {
+    frames: u32,
+    seconds: f64,
+    slowest_s: f64,
+}
+
+/// How often the frame rate is noted in the log, in seconds.
+const FRAME_RATE_NOTE_S: f64 = 10.0;
 
 /// How far trees are drawn as models: the number of levels of detail,
 /// counted from the nearest, whose trees are models (see
@@ -1067,6 +1099,83 @@ fn place_everything(
     }
 }
 
+/// F9 and F10 switch the buildings and the trees off and on.
+fn switch_layers(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut layers: ResMut<Layers>,
+    mut buildings: Query<&mut Visibility, (With<BuildingChunk>, Without<TreeChunk>)>,
+    mut trees: Query<&mut Visibility, (With<TreeChunk>, Without<BuildingChunk>)>,
+) {
+    if keys.just_pressed(KeyCode::F9) {
+        layers.buildings = !layers.buildings;
+        info!("buildings: {}", if layers.buildings { "on" } else { "off" });
+    }
+    if keys.just_pressed(KeyCode::F10) {
+        layers.trees = !layers.trees;
+        info!("trees: {}", if layers.trees { "on" } else { "off" });
+    }
+    // Every frame, so that chunks that have just arrived follow too. A
+    // chunk's visibility is inherited by the trees and buildings in it.
+    let wanted = |on: bool| {
+        if on {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        }
+    };
+    for mut visibility in &mut buildings {
+        visibility.set_if_neq(wanted(layers.buildings));
+    }
+    for mut visibility in &mut trees {
+        visibility.set_if_neq(wanted(layers.trees));
+    }
+}
+
+/// Notes the frame rate in the log every few seconds, with how much is on
+/// screen, so that a log from a test machine shows what a scene costs.
+fn note_frame_rate(
+    time: Res<Time<Real>>,
+    loader: Option<Res<ChunkLoader>>,
+    layers: Res<Layers>,
+    distance: Res<DrawDistance>,
+    tree_model_range: Res<TreeModelRange>,
+    mut stats: ResMut<FrameStats>,
+    model_trees: Query<(), With<ModelTree>>,
+    part_buildings: Query<(), With<PartBuilding>>,
+    tree_chunks: Query<(), With<TreeChunk>>,
+    building_chunks: Query<(), With<BuildingChunk>>,
+    terrain_chunks: Query<(), With<TerrainChunk>>,
+) {
+    if loader.is_none() {
+        return;
+    }
+    let frame_s = time.delta_secs_f64();
+    stats.frames += 1;
+    stats.seconds += frame_s;
+    stats.slowest_s = stats.slowest_s.max(frame_s);
+    if stats.seconds < FRAME_RATE_NOTE_S {
+        return;
+    }
+    info!(
+        "frame rate: {:.0} fps over {:.0} s (slowest frame {:.0} ms); draw distance {:.0} m, tree models \
+         up to {:.0} m; on screen: {} terrain chunks, {} tree chunks with {} model trees{}, {} building \
+         chunks with {} parts{}",
+        f64::from(stats.frames) / stats.seconds,
+        stats.seconds,
+        stats.slowest_s * 1000.0,
+        distance.metres,
+        tree_model_range.metres(),
+        terrain_chunks.iter().count(),
+        tree_chunks.iter().count(),
+        model_trees.iter().count(),
+        if layers.trees { "" } else { " (hidden)" },
+        building_chunks.iter().count(),
+        part_buildings.iter().count(),
+        if layers.buildings { "" } else { " (hidden)" },
+    );
+    *stats = FrameStats::default();
+}
+
 /// Notes in the log when a frame took much longer than the ones before
 /// it, with what the world view was doing at the time. This is how to tell,
 /// on a machine without development tools, whether stutter comes from
@@ -1736,6 +1845,47 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn layers_can_be_switched_off_and_on() {
+        let world = town_world();
+        let mut app = test_app(world, 1000.0);
+        app.insert_resource(BuildingModelSet(Some(
+            crate::part_models::test_support::bundled_buildings(),
+        )));
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+        let hidden = |app: &mut App| {
+            let mut query = app
+                .world_mut()
+                .query_filtered::<&Visibility, With<BuildingChunk>>();
+            let all: Vec<bool> = query
+                .iter(app.world())
+                .map(|visibility| *visibility == Visibility::Hidden)
+                .collect();
+            assert!(!all.is_empty());
+            (all.iter().filter(|hidden| **hidden).count(), all.len())
+        };
+        assert_eq!(hidden(&mut app).0, 0);
+
+        let press = |app: &mut App, key: KeyCode| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(key);
+            keys.clear();
+        };
+        press(&mut app, KeyCode::F9);
+        let (off, all) = hidden(&mut app);
+        assert_eq!(off, all);
+        assert!(!app.world().resource::<Layers>().buildings);
+        assert!(app.world().resource::<Layers>().trees);
+
+        press(&mut app, KeyCode::F9);
+        assert_eq!(hidden(&mut app).0, 0);
     }
 
     #[test]
