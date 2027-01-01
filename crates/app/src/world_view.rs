@@ -291,9 +291,10 @@ enum Product {
     /// Trees to draw as models.
     Trees(Option<(WorldPoint, Vec<TreePlacement>)>),
     Buildings(Option<BuildingPlan>),
-    /// The props of a chunk and the railway track in it, relative to the
-    /// same origin. `None` if the chunk has neither.
-    Props(Option<(WorldPoint, Vec<PropPlacement>, Option<MeshData>)>),
+    /// The props of a chunk and the meshes that lie on its ground (the
+    /// other roads, the railway track), relative to the same origin.
+    /// `None` if the chunk has none of them.
+    Props(Option<(WorldPoint, Vec<PropPlacement>, Vec<MeshData>)>),
 }
 
 /// The meshes of the building models, in the order world generation
@@ -697,14 +698,20 @@ fn start_world(
                             Product::Mesh(world.vegetation_chunk_mesh(id, level))
                         }
                         Job::Props(id) => {
-                            let track = world.rail_chunk_mesh(id);
+                            // Roads first, so that where a railway crosses
+                            // one the track is what is seen.
+                            let on_the_ground: Vec<MeshData> =
+                                [world.side_road_chunk_mesh(id), world.rail_chunk_mesh(id)]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
                             let props = world.prop_chunk(id);
-                            Product::Props(match (props, track) {
-                                (Some((origin, props)), track) => Some((origin, props, track)),
-                                (None, Some(track)) => {
-                                    Some((world.scenery_origin(id), Vec::new(), Some(track)))
+                            Product::Props(match props {
+                                Some((origin, props)) => Some((origin, props, on_the_ground)),
+                                None if !on_the_ground.is_empty() => {
+                                    Some((world.scenery_origin(id), Vec::new(), on_the_ground))
                                 }
-                                (None, None) => None,
+                                None => None,
                             })
                         }
                         Job::Buildings(id, detail) => {
@@ -901,7 +908,7 @@ fn request_chunks(
     }
 
     // --- Props and railway track ---
-    if loader.prop_meshes.is_some() || world.has_rails() {
+    if loader.prop_meshes.is_some() || world.has_rails() || world.has_side_roads() {
         let range = PROP_RANGE_M.min(load_m);
         let keep: HashSet<ChunkId> = near(range + chunk_size).into_iter().collect();
         loader.props.retain(|id, state| {
@@ -1037,7 +1044,7 @@ fn receive_chunks(
                 let Product::Props(props) = product else {
                     continue;
                 };
-                let entity = props.map(|(origin, props, track)| {
+                let entity = props.map(|(origin, props, on_the_ground)| {
                     let parent = commands
                         .spawn((
                             PropChunk,
@@ -1046,9 +1053,9 @@ fn receive_chunks(
                             Visibility::default(),
                         ))
                         .id();
-                    if let Some(track) = track {
+                    for mesh in on_the_ground {
                         commands.spawn((
-                            Mesh3d(meshes.add(to_bevy_mesh(track))),
+                            Mesh3d(meshes.add(to_bevy_mesh(mesh))),
                             MeshMaterial3d(loader.material.clone()),
                             Transform::default(),
                             ChildOf(parent),
@@ -2162,6 +2169,50 @@ mod tests {
             .filter(|parent| app.world().get::<PropChunk>(parent.0).is_some())
             .count();
         assert!(tracks > 0);
+    }
+
+    #[test]
+    fn other_roads_are_drawn() {
+        use ekagen_osm_extract::{Line, LineKind, RoadClass};
+        // A road running east from the test route.
+        let map = MapData {
+            lines: vec![Line {
+                kind: LineKind::Road(RoadClass::Minor),
+                id: 1,
+                points: vec![
+                    Coord::from_degrees(38.0135, 140.0005),
+                    Coord::from_degrees(38.0135, 140.006),
+                ],
+                bridge: false,
+                tunnel: false,
+                width_m: None,
+            }],
+            ..MapData::default()
+        };
+        let terrain: Arc<dyn ElevationSource> = Arc::new(|_: LatLon| Some(80.0));
+        let world = Arc::new(World::new(
+            &test_route(),
+            terrain,
+            Some(&map),
+            WorldSettings::default(),
+        ));
+        assert!(world.has_side_roads());
+        assert!(!world.has_rails());
+
+        // No models are needed for roads.
+        let mut app = test_app(world, 1500.0);
+        app.insert_resource(DrawDistance { metres: 2000.0 });
+        run_until_ready(&mut app);
+        let chunks = count::<PropChunk>(&mut app);
+        assert!((1..=3).contains(&chunks), "{chunks} chunks with a road");
+        let mut meshes = app
+            .world_mut()
+            .query_filtered::<&ChildOf, (With<Mesh3d>, Without<Prop>)>();
+        let roads = meshes
+            .iter(app.world())
+            .filter(|parent| app.world().get::<PropChunk>(parent.0).is_some())
+            .count();
+        assert_eq!(roads, chunks);
     }
 
     #[test]

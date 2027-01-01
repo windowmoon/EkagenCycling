@@ -11,6 +11,7 @@ use crate::buildings::{BuildingSettings, Buildings};
 use crate::landcover::{Cover, CoverAt, Landcover};
 use crate::rails::Rails;
 use crate::road_index::RoadIndex;
+use crate::side_roads::SideRoads;
 
 /// The numbers that shape the world.
 ///
@@ -132,6 +133,7 @@ pub struct World {
     pub(crate) landcover: Landcover,
     pub(crate) buildings: Buildings,
     pub(crate) rails: Rails,
+    pub(crate) side_roads: SideRoads,
 }
 
 impl World {
@@ -186,7 +188,12 @@ impl World {
             })
             .unwrap_or_default();
 
+        let side_roads = map
+            .map(|map| SideRoads::new(map, &projection, chunk_size_m, &road))
+            .unwrap_or_default();
+
         Self {
+            side_roads,
             rails,
             buildings,
             settings,

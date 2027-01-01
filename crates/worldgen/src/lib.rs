@@ -38,6 +38,7 @@ mod props;
 mod rails;
 mod road;
 mod road_index;
+mod side_roads;
 mod terrain;
 mod vegetation;
 mod world;
