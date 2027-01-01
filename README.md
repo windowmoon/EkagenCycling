@@ -1,7 +1,7 @@
 # Ekagen Cycling
 
 Ekagen Cycling (いいかげんサイクリング) is a desktop application for indoor
-cycling. Give it a GPX or TCX route and ride that route through a 3D world,
+cycling. Give it a GPX, TCX or FIT route and ride that route through a 3D world,
 with your smart trainer's resistance following the gradient.
 
 The world is generated procedurally from OpenStreetMap data and elevation
@@ -18,7 +18,7 @@ which is the idea.
 
 ## Planned features
 
-- Routes from GPX and TCX files, anywhere OpenStreetMap has data
+- Routes from GPX, TCX and FIT files, anywhere OpenStreetMap has data
 - Smart trainers, power meters, cadence sensors and heart rate monitors over
   Bluetooth Low Energy (FTMS)
 - Ride logs as FIT and TCX files, for manual upload to services such as
@@ -39,8 +39,8 @@ rotating cube and a few lines of text with the build, the GPU in use, the
 frame rate, whether Bluetooth is usable, and the location of the log file.
 If something goes wrong, the log file is what to attach to a bug report.
 
-To look at a route, start the application from a terminal with a GPX or TCX
-file and a speed in km/h:
+To look at a route, start the application from a terminal with a GPX, TCX or
+FIT file and a speed in km/h:
 
 ```sh
 ekagencycling --playback 30 path/to/route.gpx

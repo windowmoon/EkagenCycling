@@ -124,7 +124,7 @@ fn start(options: &Options) -> RideState {
     }
     let Some(path) = &options.route else {
         return RideState::Idle(
-            "No route. Start with a GPX or TCX file: ekagencycling --playback 30 <ROUTE>"
+            "No route. Start with a GPX, TCX or FIT file: ekagencycling --playback 30 <ROUTE>"
                 .to_owned(),
         );
     };

@@ -1,4 +1,5 @@
-//! Reading GPX and TCX files into raw points.
+//! Reading GPX and TCX files into raw points, and telling the formats
+//! apart. FIT files are read in `fit`.
 
 use ekagen_geo::LatLon;
 use roxmltree::{Document, Node};
@@ -10,6 +11,7 @@ use crate::RouteError;
 pub enum RouteFormat {
     Gpx,
     Tcx,
+    Fit,
 }
 
 /// One point as given by the route file.
@@ -56,6 +58,16 @@ impl RawRoute {
         }
         self.elevation_from_terrain = self.has_elevation();
         self.elevation_from_terrain
+    }
+}
+
+/// Parses the contents of a route file: GPX, TCX or FIT. The format is
+/// told from the contents.
+pub fn parse_bytes(bytes: &[u8]) -> Result<RawRoute, RouteError> {
+    if crate::fit::is_fit(bytes) {
+        crate::fit::parse_fit(bytes)
+    } else {
+        parse(&String::from_utf8_lossy(bytes))
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "ekagen_app"
-description = "Ekagen Cycling: ride GPX/TCX routes through a procedurally generated 3D world"
+description = "Ekagen Cycling: ride GPX, TCX and FIT routes through a procedurally generated 3D world"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

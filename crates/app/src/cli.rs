@@ -11,7 +11,7 @@ pub const USAGE: &str = "\
 Usage: ekagencycling [OPTIONS] [ROUTE]
 
 Arguments:
-  [ROUTE]  A GPX or TCX route file to ride
+  [ROUTE]  A GPX, TCX or FIT route file to ride
 
 Options:
       --playback <KM/H>     Play the route back at a constant speed, without

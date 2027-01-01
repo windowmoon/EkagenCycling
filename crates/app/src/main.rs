@@ -1,4 +1,4 @@
-//! Ekagen Cycling: ride GPX/TCX routes through a procedurally generated 3D
+//! Ekagen Cycling: ride GPX, TCX and FIT routes through a procedurally generated 3D
 //! world, with the trainer resistance following the gradient.
 //!
 //! At this stage (milestone M3) the application has two faces:

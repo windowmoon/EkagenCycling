@@ -46,6 +46,38 @@ fn loads_a_gpx_track_with_elevation() {
 }
 
 #[test]
+fn loads_a_fit_course() {
+    let route = load_data("hill-loop.fit");
+
+    assert_eq!(route.name(), Some("Synthetic hill loop (FIT)"));
+    assert_eq!(route.elevation_source(), ElevationSource::File);
+    assert!(
+        (route.length_m() - 4000.0).abs() < 10.0,
+        "{}",
+        route.length_m()
+    );
+    // The same hill as the GPX file: 100 m at the start, 160 m halfway.
+    assert!(
+        (route.total_ascent_m() - 60.0).abs() < 0.5,
+        "{}",
+        route.total_ascent_m()
+    );
+    assert!((route.at(0.0).elevation_m - 100.0).abs() < 0.5);
+    let halfway = route.at(route.length_m() / 2.0);
+    assert!((halfway.elevation_m - 160.0).abs() < 0.5);
+    let quarter = route.at(route.length_m() / 4.0);
+    // FIT stores altitude in steps of 0.2 m, so the gradient is a little
+    // less exact than from the GPX file.
+    assert!(
+        (quarter.gradient - 0.0471).abs() < 0.003,
+        "{}",
+        quarter.gradient
+    );
+    let start = route.at(0.0).position;
+    assert!((start.lat_deg() - 35.0).abs() < 1e-4 && (start.lon_deg() - 135.0).abs() < 1e-4);
+}
+
+#[test]
 fn loads_a_gpx_route_without_elevation() {
     let route = load_data("no-elevation.gpx");
 

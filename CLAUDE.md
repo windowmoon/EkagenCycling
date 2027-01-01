@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## リポジトリの現状
 
-Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナーと連携し、GPX/TCX のルートを OSM と標高データから手続き型生成した 3D 世界で走るデスクトップアプリ(Rust + Bevy)。GitHub で OSS として公開する(MIT と Apache 2.0 のデュアルライセンス)。
+Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナーと連携し、GPX/TCX/FIT のルートを OSM と標高データから手続き型生成した 3D 世界で走るデスクトップアプリ(Rust + Bevy)。GitHub で OSS として公開する(MIT と Apache 2.0 のデュアルライセンス)。
 
 **現時点は M1、M3、M4 の前半を実装済み(M2 の Bluetooth は最後に回す)。** ルートファイルを与えると、標高タイルと地図データを必要に応じて取得し、道路、地形、土地利用(森林、農地、水域など)、森林の樹木を 3D で描き、一人称視点でルート上を進む。
 
@@ -20,7 +20,7 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 クレート(`crates/<名前>`、パッケージ名は `ekagen_<名前>`)。Bevy に依存するのは `app` だけ:
 
 - `geo`: 緯度経度、距離、方位、局所平面への投影。
-- `route`: GPX と TCX の読み込み(`parse`)と正規化(`Route::from_raw`)。負荷に使う勾配はここで決まる。
+- `route`: GPX、TCX、FIT の読み込み(`parse_bytes`。FIT の復号は `fit` に自前で実装)と正規化(`Route::from_raw`)。負荷に使う勾配はここで決まる。
 - `physics`: パワーと勾配から速度を求めるモデル(`BikeParams`)。
 - `ride`: 走行の進行(`Ride`)。位置を進める仕組みは `Propulsion` トレイトで差し替える(物理モデルか一定速度か)。
 - `terrain`: 標高タイル(`Tile`、`TileStore`)と、標高の供給元のトレイト(`ElevationSource`)。
@@ -36,9 +36,9 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - 実機での確認状況は、仕様書 12章にある。M3 の描画は Windows(Intel Iris Xe)で確認済み。M4 前半は Windows で動作を確認済み(取得の確認、樹木の表示)。木の多い区間で、描画距離 3,500 m のとき 60 fps を下回る(Iris Xe)。曲がり角で一瞬落ちる現象があり、原因は未特定(遅いフレームはログに「slow frame」として残る)。対策は、複雑な物が増えて現象がはっきりしてから行う方針で、試しに書いた対策(1フレームあたりの上限と先読み)はコミット `7e7489e` にだけ残っている。樹木の形は仮のもので、開発者の評価は「粗すぎる」。M5 で CC0 素材に差し替える。
 - `osm_extract` の試験用の .osm.pbf は、`crates/osm_extract/tests/data/make_fixture.py` が生成する人工のデータ。OSM の実データはリポジトリに入れない。
 - `MapData` の型や抽出の内容を変えたら、`osm_extract::FORMAT_VERSION` を上げる(保存済みのファイルが切り出し直される)。`worldgen::hash` の計算は変えない(同じ種から同じ世界にならなくなる)。
-- 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない。
+- 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない(FIT は `make_fit.py` が生成する)。
 
-- `ekagencycling.md`: 仕様書(版0.50)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.51)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 
@@ -110,7 +110,7 @@ packaging/package.sh linux <label>      # dist/ に tar.gz と SHA-256 を出力
 
 `crates/` の下に、Bevy に依存しない独立クレート群と、Bevy アプリ本体(`app`)を置く。CI のランナーには GPU も Bluetooth もないため、**試験できる処理は Bevy に依存しないクレートに寄せる** のが基本方針。
 
-- `route`(GPX/TCX の読み込みと正規化)、`geo`(座標変換)、`osm_extract`、`terrain`(Skadi 形式の標高タイル)、`worldgen`(配置計画の生成まで。メッシュ化は `app` 側)、`physics`、`trainer`、`ridelog`(記録と FIT/TCX への変換)
+- `route`(GPX/TCX/FIT の読み込みと正規化)、`geo`(座標変換)、`osm_extract`、`terrain`(Skadi 形式の標高タイル)、`worldgen`(配置計画の生成まで。メッシュ化は `app` 側)、`physics`、`trainer`、`ridelog`(記録と FIT/TCX への変換)
 - `datastore`(データの置き場所と目録)と `datafetch`(必要なデータの割り出し、ダウンロード、検証、切り出し、配置)は、本体とデータ取得ツール(`datatool`。別の実行ファイル、暫定名 `ekagencycling-data`)で共用する。同じ処理を別々に実装しない。
 - Bluetooth(btleplug + Tokio)は Bevy のシステムとは別スレッドで動かし、チャネルで値を受け渡す。
 
@@ -137,7 +137,7 @@ packaging/package.sh linux <label>      # dist/ に tar.gz と SHA-256 を出力
 - 依存クレートは MIT、Apache 2.0、BSD 系など寛容なライセンスに限る。GPL 系は追加しない(必要なら開発者に確認)。各クレートの `Cargo.toml` に `license = "MIT OR Apache-2.0"` を書く。
 - 3D 素材は CC0 を基本とする。CC BY-SA / NC / ND と、単体再配布を禁じる素材は使わない。第三者の素材とフォント(M PLUS Rounded 1c、OFL。Google Fonts 版)は、出典とライセンスを `docs/CREDITS.md` に記録してからコミットする。
 - アプリ内に「© OpenStreetMap contributors」と Terrain Tiles の出典を表示する。OSM を加工した中間データ(抽出キャッシュ、配置計画)をアプリ外へ配布する機能は作らない(ODbL)。
-- 標高タイルや `.osm.pbf` などの大きなデータ、個人の走行記録に由来する GPX/TCX、秘密情報、Zwift の参考画像(8.2節、8.6節)はリポジトリに入れない。UI は配置だけを参考にし、意匠と名称は流用しない。
+- 標高タイルや `.osm.pbf` などの大きなデータ、個人の走行記録に由来する GPX/TCX/FIT、秘密情報、Zwift の参考画像(8.2節、8.6節)はリポジトリに入れない。UI は配置だけを参考にし、意匠と名称は流用しない。
 - FIT の製造者の項目に他社の値を入れない(`development` を使う。8.8節)。Garmin Connect への非公式な自動登録は実装しない(10.2節)。
 
 ## 開発の段階(12章)

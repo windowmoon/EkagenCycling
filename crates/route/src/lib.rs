@@ -1,4 +1,4 @@
-//! Reads GPX and TCX route files and prepares them for riding.
+//! Reads GPX, TCX and FIT route files and prepares them for riding.
 //!
 //! Loading a route has two stages:
 //!
@@ -16,6 +16,7 @@
 //! (spec 4.3, 5.3).
 
 mod error;
+mod fit;
 mod normalize;
 mod parse;
 
@@ -23,7 +24,7 @@ use std::path::Path;
 
 pub use error::RouteError;
 pub use normalize::{ElevationSource, NormalizeSettings, Route, RoutePoint};
-pub use parse::{RawPoint, RawRoute, RouteFormat, parse};
+pub use parse::{RawPoint, RawRoute, RouteFormat, parse, parse_bytes};
 
 /// Reads the route file at `path` without normalizing it.
 ///
@@ -35,8 +36,7 @@ pub fn load_raw(path: &Path) -> Result<RawRoute, RouteError> {
         path: path.to_owned(),
         source,
     })?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut raw = parse(&text)?;
+    let mut raw = parse_bytes(&bytes)?;
     if raw.name.is_none() {
         raw.name = path
             .file_stem()
