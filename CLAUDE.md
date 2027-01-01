@@ -38,7 +38,7 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - `MapData` の型や抽出の内容を変えたら、`osm_extract::FORMAT_VERSION` を上げる(保存済みのファイルが切り出し直される)。`worldgen::hash` の計算は変えない(同じ種から同じ世界にならなくなる)。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない(FIT は `make_fit.py` が生成する)。
 
-- `ekagencycling.md`: 仕様書(版0.51)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.52)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 
