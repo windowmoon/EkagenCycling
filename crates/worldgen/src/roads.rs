@@ -21,9 +21,41 @@ use crate::world::{World, WorldPoint};
 
 /// The spacing of the points a road is built from, in metres.
 const STEP_M: f64 = 8.0;
-/// How far above the ground the surface lies, in metres: enough not to
-/// flicker against the terrain, which is drawn from a coarser grid.
-const LIFT_M: f64 = 0.12;
+/// How far above the ground the surface of the least of roads lies, in
+/// metres: enough not to flicker against the terrain, which is drawn from
+/// a coarser grid.
+const LIFT_M: f64 = 0.08;
+/// How much higher each more important kind of road lies than the one
+/// below it, in metres. Where two roads overlap, the more important one
+/// is on top, everywhere, instead of the two flickering or taking turns.
+const LIFT_STEP_M: f64 = 0.015;
+
+/// How important a kind of road is: paths least, motorways most.
+fn rank(class: RoadClass) -> u8 {
+    match class {
+        RoadClass::Path => 0,
+        RoadClass::Cycleway => 1,
+        RoadClass::Track => 2,
+        RoadClass::Service => 3,
+        RoadClass::Minor => 4,
+        RoadClass::Tertiary => 5,
+        RoadClass::Secondary => 6,
+        RoadClass::Primary => 7,
+        RoadClass::Trunk => 8,
+        RoadClass::Motorway => 9,
+    }
+}
+
+/// The least rank of a road for cars. A path or a cycleway is not drawn
+/// where it lies on such a road: pavements and crossings are mapped as
+/// lines of their own, and a strip of path on top of the carriageway, or
+/// showing through it, looks wrong.
+const CARRIAGEWAY_RANK: u8 = 2;
+
+/// How far above the ground the surface of a road of a rank lies.
+fn lift_m(rank: u8) -> f64 {
+    LIFT_M + LIFT_STEP_M * f64::from(rank)
+}
 
 /// Colours, in linear RGB.
 const PAVED: [f32; 4] = [0.07, 0.07, 0.075, 1.0];
@@ -55,6 +87,7 @@ struct Road {
     /// vector (east, north), turning evenly round corners.
     sides: Vec<[f64; 2]>,
     half_width_m: f64,
+    rank: u8,
     paved: bool,
     bridge: bool,
 }
@@ -115,34 +148,51 @@ impl Roads {
                 .filter(|width| width.is_finite() && (1.0..=40.0).contains(width))
                 .unwrap_or_else(|| default_width_m(class));
             let sides = sides_of(&points);
-            let index = roads.roads.len() as u32;
-            for piece in 0..points.len() - 1 {
+            roads.roads.push(Road {
+                points,
+                sides,
+                half_width_m: width_m / 2.0,
+                rank: rank(class),
+                paved: !matches!(class, RoadClass::Track | RoadClass::Path),
+                bridge: line.bridge,
+            });
+        }
+        // Every piece of every road, by where its middle is.
+        let middle_of = |road: &Road, piece: usize| {
+            [
+                (road.points[piece][0] + road.points[piece + 1][0]) / 2.0,
+                (road.points[piece][1] + road.points[piece + 1][1]) / 2.0,
+            ]
+        };
+        for (index, road) in roads.roads.iter().enumerate() {
+            for piece in 0..road.points.len() - 1 {
+                roads
+                    .by_cell
+                    .entry(cell_of(middle_of(road, piece)))
+                    .or_default()
+                    .push((index as u32, piece as u32));
+            }
+        }
+        // The pieces to draw, by chunk: all but the pieces of paths and
+        // cycleways that lie on a road for cars.
+        for (index, road) in roads.roads.iter().enumerate() {
+            for piece in 0..road.points.len() - 1 {
+                if road.rank < CARRIAGEWAY_RANK
+                    && roads.covered(middle_of(road, piece), 0.0, CARRIAGEWAY_RANK)
+                {
+                    continue;
+                }
+                let start = road.points[piece];
                 let chunk = ChunkId {
-                    x: (points[piece][0] / chunk_size_m).floor() as i32,
-                    y: (points[piece][1] / chunk_size_m).floor() as i32,
+                    x: (start[0] / chunk_size_m).floor() as i32,
+                    y: (start[1] / chunk_size_m).floor() as i32,
                 };
                 roads
                     .by_chunk
                     .entry(chunk)
                     .or_default()
-                    .push((index, piece as u32));
-                let middle = [
-                    (points[piece][0] + points[piece + 1][0]) / 2.0,
-                    (points[piece][1] + points[piece + 1][1]) / 2.0,
-                ];
-                roads
-                    .by_cell
-                    .entry(cell_of(middle))
-                    .or_default()
-                    .push((index, piece as u32));
+                    .push((index as u32, piece as u32));
             }
-            roads.roads.push(Road {
-                points,
-                sides,
-                half_width_m: width_m / 2.0,
-                paved: !matches!(class, RoadClass::Track | RoadClass::Path),
-                bridge: line.bridge,
-            });
         }
         roads
     }
@@ -153,6 +203,12 @@ impl Roads {
 
     /// Whether a point is on a road, or within `margin_m` of its edge.
     pub fn covers(&self, point: [f64; 2], margin_m: f64) -> bool {
+        self.covered(point, margin_m, 0)
+    }
+
+    /// Whether a point is on a road of at least a rank, or within
+    /// `margin_m` of its edge.
+    fn covered(&self, point: [f64; 2], margin_m: f64, least_rank: u8) -> bool {
         let (cx, cy) = cell_of(point);
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -161,6 +217,9 @@ impl Roads {
                 };
                 for &(road, piece) in pieces {
                     let road = &self.roads[road as usize];
+                    if road.rank < least_rank {
+                        continue;
+                    }
                     let (a, b) = (road.points[piece as usize], road.points[piece as usize + 1]);
                     // The distance from the point to the piece.
                     let (along, to_point) = (
@@ -276,7 +335,7 @@ impl World {
                     corners[end * 2 + edge] = WorldPoint {
                         east_m,
                         north_m,
-                        up_m: up_m + LIFT_M,
+                        up_m: up_m + lift_m(road.rank),
                     }
                     .relative_to(origin);
                 }
@@ -403,7 +462,13 @@ mod tests {
         assert!((400..=410).contains(&all.len()), "{} vertices", all.len());
         for (position, color) in &all {
             let ground = world.ground_height_m(position[0], position[1]);
-            assert!((position[2] - ground - LIFT_M).abs() < 0.01);
+            // The primary road lies higher than the track.
+            let lift = if (position[1] - 300.0).abs() < 10.0 {
+                lift_m(rank(RoadClass::Primary))
+            } else {
+                lift_m(rank(RoadClass::Track))
+            };
+            assert!((position[2] - ground - lift).abs() < 0.01);
             assert!((100.0 - 0.01..=500.0 + 0.01).contains(&position[0]));
             // The primary road is 8 m wide and paved; the track 3 m, not.
             if (position[1] - 300.0).abs() < 10.0 {
@@ -493,7 +558,8 @@ mod tests {
                 ((position[0] - 3.0).abs() - 3.5).abs() < 0.01,
                 "{position:?}"
             );
-            let expected = 100.0 - world.settings().road_clearance_m + LIFT_M;
+            let expected =
+                100.0 - world.settings().road_clearance_m + lift_m(rank(RoadClass::Secondary));
             assert!((position[2] - expected).abs() < 0.01, "{position:?}");
         }
         // The crossing road runs right through, at the same height where
@@ -509,6 +575,89 @@ mod tests {
             east.windows(2)
                 .all(|pair| pair[1] - pair[0] <= STEP_M + 0.01)
         );
+    }
+
+    #[test]
+    fn a_path_is_not_drawn_where_it_lies_on_a_road_for_cars() {
+        let world = world_with(|projection| {
+            vec![
+                // A road, 8 m wide.
+                road(
+                    projection,
+                    1,
+                    RoadClass::Primary,
+                    &[[100.0, 300.0], [500.0, 300.0]],
+                ),
+                // A pavement mapped along it, 2 m from its centre line:
+                // on the carriageway as drawn.
+                road(
+                    projection,
+                    2,
+                    RoadClass::Path,
+                    &[[100.0, 302.0], [500.0, 302.0]],
+                ),
+                // A path that crosses the road.
+                road(
+                    projection,
+                    3,
+                    RoadClass::Path,
+                    &[[300.0, 200.0], [300.0, 400.0]],
+                ),
+                // A cycleway beside the road, clear of it.
+                road(
+                    projection,
+                    4,
+                    RoadClass::Cycleway,
+                    &[[100.0, 310.0], [500.0, 310.0]],
+                ),
+                // A minor road that crosses it: roads for cars overlap.
+                road(
+                    projection,
+                    5,
+                    RoadClass::Minor,
+                    &[[400.0, 200.0], [400.0, 400.0]],
+                ),
+            ]
+        });
+        let all = vertices(&world);
+        let unpaved: Vec<&([f64; 3], [f32; 4])> =
+            all.iter().filter(|(_, color)| *color == UNPAVED).collect();
+        // Nothing of the pavement; the crossing path stops at the edges of
+        // the road and goes on beyond it.
+        assert!(!unpaved.is_empty());
+        for (position, _) in &unpaved {
+            assert!((position[0] - 300.0).abs() < 1.0, "{position:?}");
+            assert!((position[1] - 300.0).abs() >= 4.0 - 0.01, "{position:?}");
+        }
+        let north: Vec<f64> = unpaved.iter().map(|(position, _)| position[1]).collect();
+        assert!(north.iter().any(|&north| north < 210.0));
+        assert!(north.iter().any(|&north| north > 390.0));
+        // The pieces that stop at the road come close to its edge.
+        let nearest = north
+            .iter()
+            .map(|north| (north - 300.0).abs())
+            .fold(f64::MAX, f64::min);
+        assert!(nearest <= 4.0 + STEP_M, "{nearest}");
+        // The cycleway is all there, and so is the minor road, which lies
+        // lower than the primary road where they cross.
+        let at = |east: f64, north: f64| {
+            all.iter()
+                .filter(|(position, _)| {
+                    (position[0] - east).abs() < 6.0 && (position[1] - north).abs() < 6.0
+                })
+                .map(|(position, _)| position[2])
+                .collect::<Vec<f64>>()
+        };
+        assert!(!at(300.0, 310.0).is_empty());
+        let crossing = at(400.0, 300.0);
+        let (low, high) = crossing
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(low, high), &up| {
+                (low.min(up), high.max(up))
+            });
+        let step = lift_m(rank(RoadClass::Primary)) - lift_m(rank(RoadClass::Minor));
+        assert!((high - low - step).abs() < 0.01, "{low} to {high}");
+        assert!(step > 0.03);
     }
 
     #[test]
