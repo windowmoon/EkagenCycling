@@ -39,8 +39,14 @@ struct Scatter {
     cell_m: f64,
     /// The chance that a cell with room has a prop.
     chance: f64,
-    /// How far from the prop the water must reach, in metres.
+    /// How far from the prop the water of a lake or a river must reach,
+    /// in metres.
     room_m: f64,
+    /// How far from the prop the sea must reach, in metres, and how deep
+    /// it must be all the way. The shore in the elevation data is coarse,
+    /// and a boat in the shallows looks stranded from the road.
+    sea_room_m: f64,
+    sea_depth_m: f64,
     /// Whether the prop also floats on lakes and rivers, or only on the
     /// sea.
     inland: bool,
@@ -51,16 +57,20 @@ const SCATTERS: [Scatter; 2] = [
     Scatter {
         kind: PropKind::Boat,
         cell_m: 70.0,
-        chance: 0.35,
+        chance: 0.2,
         room_m: 7.0,
+        sea_room_m: 30.0,
+        sea_depth_m: 2.0,
         inland: true,
         salt: 40,
     },
     Scatter {
         kind: PropKind::Ship,
         cell_m: 320.0,
-        chance: 0.5,
+        chance: 0.35,
         room_m: 50.0,
+        sea_room_m: 100.0,
+        sea_depth_m: 5.0,
         inland: false,
         salt: 50,
     },
@@ -154,26 +164,33 @@ impl World {
     /// there and for `scatter.room_m` around it: the sea, or for props
     /// that float inland, a lake or a river of the map data.
     fn water_surface_m(&self, east_m: f64, north_m: f64, scatter: &Scatter) -> Option<f64> {
-        let room = scatter.room_m;
-        let around = [
-            [0.0, 0.0],
-            [room, 0.0],
-            [-room, 0.0],
-            [0.0, room],
-            [0.0, -room],
-        ];
-        // The sea: terrain well below sea level everywhere around.
+        // Points to look at around the prop: the middle, and two rings.
+        let around = |room: f64| {
+            let mut points = vec![[0.0, 0.0]];
+            for (share, count) in [(0.5, 6), (1.0, 12)] {
+                for step in 0..count {
+                    let angle = std::f64::consts::TAU * f64::from(step) / f64::from(count);
+                    points.push([room * share * angle.cos(), room * share * angle.sin()]);
+                }
+            }
+            points
+        };
+        // The sea: ground well below sea level everywhere around. The
+        // ground, not the raw terrain: near the road the ground is raised
+        // to meet it.
         let sea_m = self.sea_level_m();
         let at_sea = self.has_terrain()
-            && around.iter().all(|offset| {
+            && around(scatter.sea_room_m).iter().all(|offset| {
                 self.terrain_m(east_m + offset[0], north_m + offset[1])
-                    .is_some_and(|terrain_m| terrain_m < sea_m - 1.0)
+                    .is_some()
+                    && self.ground_height_m(east_m + offset[0], north_m + offset[1])
+                        < sea_m - scatter.sea_depth_m
             });
         if at_sea {
             return Some(sea_m);
         }
         let on_a_lake = scatter.inland
-            && around.iter().all(|offset| {
+            && around(scatter.room_m).iter().all(|offset| {
                 self.landcover
                     .at(east_m + offset[0], north_m + offset[1])
                     .cover
@@ -238,9 +255,9 @@ mod tests {
     fn boats_float_on_lakes_and_nowhere_else() {
         let world = lake_world(1);
         let props = all_props(&world);
-        // 800 m × 2000 m of lake in 70 m cells, a third of them with a
-        // boat: about 110.
-        assert!((60..170).contains(&props.len()), "{} props", props.len());
+        // 800 m × 2000 m of lake in 70 m cells, a fifth of them with a
+        // boat: about 65.
+        assert!((35..110).contains(&props.len()), "{} props", props.len());
         for (id, origin, placement) in &props {
             // No ships on a lake.
             assert_eq!(placement.kind, PropKind::Boat);
@@ -267,7 +284,7 @@ mod tests {
             .iter()
             .map(|(_, _, placement)| placement.variant % 25)
             .collect();
-        assert!(models.len() > 12, "{} of 25 models", models.len());
+        assert!(models.len() > 10, "{} of 25 models", models.len());
     }
 
     #[test]
@@ -310,7 +327,16 @@ mod tests {
         assert!(count(PropKind::Boat) > count(PropKind::Ship));
         for (origin, placement) in &props {
             let east_m = origin.east_m + f64::from(placement.offset[0]);
-            assert!(east_m > 500.0, "afloat on land at {east_m} m east");
+            // Well off the shore, which is 500 m east of the road.
+            let room = if placement.kind == PropKind::Ship {
+                100.0
+            } else {
+                30.0
+            };
+            assert!(
+                east_m > 500.0 + room - 1.0,
+                "{east_m} m east is too near the shore"
+            );
             let up_m = origin.up_m + f64::from(placement.offset[1]);
             assert!((up_m + DRAUGHT_M).abs() < 0.01, "at {up_m} m");
         }
@@ -343,7 +369,7 @@ mod tests {
             WorldSettings::default(),
         );
         let props = all_props(&world);
-        assert!(props.len() > 20);
+        assert!(props.len() > 12);
         for (_, origin, placement) in &props {
             let east_m = origin.east_m + f64::from(placement.offset[0]);
             assert!(
