@@ -28,9 +28,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use bevy::asset::RenderAssetUsages;
+use bevy::diagnostic::DiagnosticsStore;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
+use bevy::render::render_resource::Face;
 use ekagen_parts::{Front, PartMesh};
 use ekagen_worldgen::{
     BuildingChunk as BuildingPlan, BuildingDetail, BuildingPlacement, ChunkId, MeshData, PropKind,
@@ -91,6 +93,7 @@ impl Plugin for WorldViewPlugin {
             .init_resource::<LookOffset>()
             .init_resource::<PropModelSet>()
             .init_resource::<FrameStats>()
+            .init_resource::<Experiments>()
             .add_systems(Startup, spawn_camera_and_light)
             .add_systems(
                 Update,
@@ -98,6 +101,7 @@ impl Plugin for WorldViewPlugin {
                     start_world,
                     change_draw_distance,
                     change_tree_model_range,
+                    switch_experiments,
                     request_chunks,
                     receive_chunks,
                     turn_the_view,
@@ -278,6 +282,38 @@ impl Default for Layers {
     }
 }
 
+/// Ways of drawing to compare on a test machine, to find out what the
+/// frame rate depends on. The picture is the same either way, except for
+/// the smoothness of edges (F4) and for models made of single sheets
+/// (F11). What proves faster becomes the way it is done, or part of the
+/// quality settings (spec 5.9).
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Experiments {
+    /// F4: smooth edges with four samples per pixel (Bevy's default).
+    pub msaa: bool,
+    /// F8: draw the building parts of a chunk as one mesh instead of one
+    /// entity per part.
+    pub merged_buildings: bool,
+    /// F11: do not draw the faces of models that point away from the
+    /// viewer.
+    pub cull_back_faces: bool,
+}
+
+impl Default for Experiments {
+    fn default() -> Self {
+        Self {
+            msaa: true,
+            merged_buildings: false,
+            cull_back_faces: false,
+        }
+    }
+}
+
+/// The building parts of a chunk drawn as one mesh, and how many they are.
+/// A child of its [`BuildingChunk`].
+#[derive(Component)]
+struct MergedParts(usize);
+
 /// Frame times gathered for the periodic note in the log.
 #[derive(Resource, Default)]
 struct FrameStats {
@@ -352,7 +388,8 @@ enum Job {
     /// The trees of a chunk at a level of detail, as models or as one mesh
     /// of simple shapes.
     Trees(ChunkId, usize, bool),
-    Buildings(ChunkId, BuildingDetail),
+    /// The buildings of a chunk, with the parts as one mesh or not.
+    Buildings(ChunkId, BuildingDetail, bool),
     Props(ChunkId),
 }
 
@@ -368,7 +405,10 @@ enum Product {
     Mesh(Option<(WorldPoint, MeshData)>),
     /// Trees to draw as models.
     Trees(Option<(WorldPoint, Vec<TreePlacement>)>),
-    Buildings(Option<BuildingPlan>),
+    /// The buildings of a chunk and, if the parts are drawn as one mesh,
+    /// that mesh and the number of parts in it. The plan then has no
+    /// placements left.
+    Buildings(Option<BuildingPlan>, Option<(MeshData, usize)>),
     /// The props of a chunk and the meshes that lie on its ground (the
     /// other roads, the railway track), relative to the same origin.
     /// `None` if the chunk has none of them.
@@ -394,40 +434,86 @@ impl BuildingMeshes {
     /// origin of its chunk.
     fn place(&self, placement: &BuildingPlacement) -> Option<(Handle<Mesh>, Transform)> {
         let model = self.models.get(placement.part)?;
-        // The placement is for a model whose front faces +z and whose
-        // width is along x. Other models are turned to match.
-        let (turn, across_is_x) = match model.front {
-            Front::PlusZ => (0.0, true),
-            Front::MinusZ => (std::f32::consts::PI, true),
-            Front::PlusX => (-std::f32::consts::FRAC_PI_2, false),
-            Front::MinusX => (std::f32::consts::FRAC_PI_2, false),
-        };
-        let scale = if across_is_x {
-            Vec3::new(
-                placement.scale_width,
-                placement.scale_height,
-                placement.scale_depth,
-            )
-        } else {
-            Vec3::new(
-                placement.scale_depth,
-                placement.scale_height,
-                placement.scale_width,
-            )
-        };
-        let rotation = Quat::from_rotation_y(placement.yaw + turn);
-        // Put the middle of the model's base, not its origin, on the spot.
-        let center = Vec3::new(model.center[0], 0.0, model.center[1]);
-        let translation = Vec3::from_array(placement.offset) - rotation * (scale * center);
         Some((
             model.mesh.clone(),
-            Transform {
-                translation,
-                rotation,
-                scale,
-            },
+            part_transform(model.front, model.center, placement),
         ))
     }
+}
+
+/// Where to put a building model, relative to the origin of its chunk:
+/// `front` is the way the model faces and `center` the middle of its base
+/// (x, z), in metres.
+fn part_transform(front: Front, center: [f32; 2], placement: &BuildingPlacement) -> Transform {
+    // The placement is for a model whose front faces +z and whose width is
+    // along x. Other models are turned to match.
+    let (turn, across_is_x) = match front {
+        Front::PlusZ => (0.0, true),
+        Front::MinusZ => (std::f32::consts::PI, true),
+        Front::PlusX => (-std::f32::consts::FRAC_PI_2, false),
+        Front::MinusX => (std::f32::consts::FRAC_PI_2, false),
+    };
+    let scale = if across_is_x {
+        Vec3::new(
+            placement.scale_width,
+            placement.scale_height,
+            placement.scale_depth,
+        )
+    } else {
+        Vec3::new(
+            placement.scale_depth,
+            placement.scale_height,
+            placement.scale_width,
+        )
+    };
+    let rotation = Quat::from_rotation_y(placement.yaw + turn);
+    // Put the middle of the model's base, not its origin, on the spot.
+    let center = Vec3::new(center[0], 0.0, center[1]);
+    let translation = Vec3::from_array(placement.offset) - rotation * (scale * center);
+    Transform {
+        translation,
+        rotation,
+        scale,
+    }
+}
+
+/// All the building parts of a chunk as one mesh, relative to the origin
+/// of the chunk, and how many parts went into it. `None` if there are
+/// none. The picture is the same as with one entity per part.
+fn merge_parts(
+    models: &BuildingModels,
+    placements: &[BuildingPlacement],
+) -> Option<(MeshData, usize)> {
+    let mut merged = MeshData::default();
+    let mut parts = 0;
+    for placement in placements {
+        let Some(model) = models.models.get(placement.part) else {
+            continue;
+        };
+        let transform = part_transform(model.front, model.center, placement);
+        let first = merged.positions.len() as u32;
+        merged
+            .positions
+            .extend(model.mesh.positions.iter().map(|position| {
+                transform
+                    .transform_point(Vec3::from_array(*position))
+                    .to_array()
+            }));
+        // A normal is scaled by the inverse of what scales the surface.
+        merged
+            .normals
+            .extend(model.mesh.normals.iter().map(|normal| {
+                (transform.rotation * (Vec3::from_array(*normal) / transform.scale))
+                    .normalize_or(Vec3::Y)
+                    .to_array()
+            }));
+        merged.colors.extend_from_slice(&model.mesh.colors);
+        merged
+            .indices
+            .extend(model.mesh.indices.iter().map(|index| first + index));
+        parts += 1;
+    }
+    (parts > 0).then_some((merged, parts))
 }
 
 /// The meshes of the tree models, with the height of each model in metres.
@@ -473,15 +559,17 @@ struct ChunkLoader {
     props: HashMap<ChunkId, Option<Option<Entity>>>,
     /// The prop models, if there are any.
     prop_meshes: Option<PropMeshes>,
+    /// The material of every model.
+    part_material: Handle<StandardMaterial>,
 }
 
 /// The buildings of one chunk.
 struct BuildingState {
-    /// The detail on screen and its entity. The entity is `None` for a
-    /// chunk without buildings.
-    shown: Option<(BuildingDetail, Option<Entity>)>,
-    /// The detail that has been asked for and not yet arrived.
-    pending: Option<BuildingDetail>,
+    /// The detail on screen, whether its parts are one mesh, and its
+    /// entity. The entity is `None` for a chunk without buildings.
+    shown: Option<((BuildingDetail, bool), Option<Entity>)>,
+    /// What has been asked for and not yet arrived.
+    pending: Option<(BuildingDetail, bool)>,
 }
 
 enum TerrainState {
@@ -546,9 +634,14 @@ struct FrameWork {
 #[derive(Resource, Default)]
 pub struct WorldReady(pub bool);
 
-fn spawn_camera_and_light(mut commands: Commands, distance: Res<DrawDistance>) {
+fn spawn_camera_and_light(
+    mut commands: Commands,
+    distance: Res<DrawDistance>,
+    experiments: Res<Experiments>,
+) {
     commands.spawn((
         Camera3d::default(),
+        msaa(*experiments),
         Projection::Perspective(PerspectiveProjection {
             fov: 70f32.to_radians(),
             near: 0.2,
@@ -732,6 +825,7 @@ fn start_world(
         .unwrap_or(1);
     for worker in 0..workers {
         let world = Arc::clone(&world);
+        let building_models = building_models.0.clone();
         let jobs = Arc::clone(&job_receiver);
         let results = result_sender.clone();
         let spawned = std::thread::Builder::new()
@@ -772,8 +866,17 @@ fn start_world(
                                 None => None,
                             })
                         }
-                        Job::Buildings(id, detail) => {
-                            Product::Buildings(world.building_chunk(id, detail))
+                        Job::Buildings(id, detail, merged) => {
+                            let mut plan = world.building_chunk(id, detail);
+                            let parts = match (&mut plan, &building_models) {
+                                (Some(plan), Some(models)) if merged => {
+                                    let parts = merge_parts(models, &plan.placements);
+                                    plan.placements.clear();
+                                    parts
+                                }
+                                _ => None,
+                            };
+                            Product::Buildings(plan, parts)
                         }
                     };
                     if results.send(Built { job, product }).is_err() {
@@ -809,6 +912,7 @@ fn start_world(
         building_meshes,
         props: HashMap::new(),
         prop_meshes,
+        part_material,
     });
 }
 
@@ -869,6 +973,60 @@ fn change_tree_model_range(
     }
 }
 
+/// F4, F8 and F11 switch between ways of drawing (see [`Experiments`]).
+fn switch_experiments(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut experiments: ResMut<Experiments>,
+    loader: Option<Res<ChunkLoader>>,
+    cameras: Query<Entity, With<Camera3d>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let on_off = |on: bool| if on { "on" } else { "off" };
+    if keys.just_pressed(KeyCode::F4) {
+        experiments.msaa = !experiments.msaa;
+        info!("smooth edges (MSAA): {}", on_off(experiments.msaa));
+        for camera in &cameras {
+            commands.entity(camera).insert(msaa(*experiments));
+        }
+    }
+    if keys.just_pressed(KeyCode::F8) {
+        // Chunks on screen are asked for again in the new form, and
+        // replaced as they arrive.
+        experiments.merged_buildings = !experiments.merged_buildings;
+        info!(
+            "building parts as one mesh per chunk: {}",
+            on_off(experiments.merged_buildings)
+        );
+    }
+    if keys.just_pressed(KeyCode::F11) {
+        experiments.cull_back_faces = !experiments.cull_back_faces;
+        info!(
+            "back faces of models: {}",
+            if experiments.cull_back_faces {
+                "not drawn"
+            } else {
+                "drawn"
+            }
+        );
+        let material = loader.and_then(|loader| materials.get_mut(&loader.part_material));
+        if let Some(mut material) = material {
+            let cull = experiments.cull_back_faces;
+            material.double_sided = !cull;
+            material.cull_mode = cull.then_some(Face::Back);
+        }
+    }
+}
+
+/// The edge smoothing for a camera.
+fn msaa(experiments: Experiments) -> Msaa {
+    if experiments.msaa {
+        Msaa::Sample4
+    } else {
+        Msaa::Off
+    }
+}
+
 /// Asks for the terrain and the trees that have come into range and
 /// removes what has gone out of it.
 fn request_chunks(
@@ -877,6 +1035,7 @@ fn request_chunks(
     loader: Option<ResMut<ChunkLoader>>,
     distance: Res<DrawDistance>,
     tree_model_range: Res<TreeModelRange>,
+    experiments: Res<Experiments>,
     mut ready: ResMut<WorldReady>,
     mut work: ResMut<FrameWork>,
 ) {
@@ -950,14 +1109,18 @@ fn request_chunks(
                 shown: None,
                 pending: None,
             });
-            let shown = state.shown.map(|(detail, _)| detail);
+            let wanted = (wanted, experiments.merged_buildings);
+            let shown = state.shown.map(|(form, _)| form);
             if shown == Some(wanted) || state.pending == Some(wanted) {
                 continue;
             }
             missing += 1;
             if state.pending.is_none()
                 && pending < MAX_PENDING_CHUNKS
-                && loader.jobs.send(Job::Buildings(id, wanted)).is_ok()
+                && loader
+                    .jobs
+                    .send(Job::Buildings(id, wanted.0, wanted.1))
+                    .is_ok()
             {
                 state.pending = Some(wanted);
                 pending += 1;
@@ -1141,15 +1304,15 @@ fn receive_chunks(
                 // A chunk without props is not worth a note.
                 shown += usize::from(entity.is_some());
             }
-            Job::Buildings(id, detail) => {
+            Job::Buildings(id, detail, merged) => {
                 let Some(state) = loader.buildings.get_mut(&id) else {
                     continue; // The chunk went out of range meanwhile.
                 };
-                if state.pending != Some(detail) {
+                if state.pending != Some((detail, merged)) {
                     continue;
                 }
                 state.pending = None;
-                let Product::Buildings(plan) = product else {
+                let Product::Buildings(plan, merged_parts) = product else {
                     continue;
                 };
                 // Replace what is shown so far.
@@ -1173,6 +1336,16 @@ fn receive_chunks(
                             ChildOf(parent),
                         ));
                     }
+                    if let Some((mesh, parts)) = merged_parts {
+                        commands.spawn((
+                            MergedParts(parts),
+                            Mesh3d(meshes.add(to_bevy_mesh(mesh))),
+                            MeshMaterial3d(loader.part_material.clone()),
+                            Transform::default(),
+                            ChildOf(parent),
+                        ));
+                        buildings_shown += parts;
+                    }
                     if let Some(models) = &loader.building_meshes {
                         let bundles: Vec<_> = plan
                             .placements
@@ -1194,7 +1367,7 @@ fn receive_chunks(
                     parent
                 });
                 if let Some(state) = loader.buildings.get_mut(&id) {
-                    state.shown = Some((detail, entity));
+                    state.shown = Some(((detail, merged), entity));
                 }
                 shown += 1;
             }
@@ -1258,7 +1431,7 @@ fn receive_chunks(
                         }
                         parent
                     }),
-                    Product::Buildings(_) | Product::Props(_) => None,
+                    Product::Buildings(..) | Product::Props(_) => None,
                 };
                 state.shown = Some((level, entity));
                 shown += 1;
@@ -1365,6 +1538,9 @@ fn note_frame_rate(
     mut stats: ResMut<FrameStats>,
     model_trees: Query<(), With<ModelTree>>,
     part_buildings: Query<(), With<PartBuilding>>,
+    merged_parts: Query<&MergedParts>,
+    experiments: Res<Experiments>,
+    diagnostics: Option<Res<DiagnosticsStore>>,
     tree_chunks: Query<(), With<TreeChunk>>,
     building_chunks: Query<(), With<BuildingChunk>>,
     terrain_chunks: Query<(), With<TerrainChunk>>,
@@ -1383,7 +1559,7 @@ fn note_frame_rate(
     info!(
         "frame rate: {:.0} fps over {:.0} s (slowest frame {:.0} ms); draw distance {:.0} m, tree models \
          up to {:.0} m; on screen: {} terrain chunks, {} tree chunks with {} model trees{}, {} building \
-         chunks with {} parts{}, {} props",
+         chunks with {} parts{}, {} props; smooth edges {}, building parts {}, back faces of models {}",
         f64::from(stats.frames) / stats.seconds,
         stats.seconds,
         stats.slowest_s * 1000.0,
@@ -1394,11 +1570,80 @@ fn note_frame_rate(
         model_trees.iter().count(),
         if layers.trees { "" } else { " (hidden)" },
         building_chunks.iter().count(),
-        part_buildings.iter().count(),
+        part_buildings.iter().count() + merged_parts.iter().map(|parts| parts.0).sum::<usize>(),
         if layers.buildings { "" } else { " (hidden)" },
         props.iter().count(),
+        if experiments.msaa { "on" } else { "off" },
+        if experiments.merged_buildings {
+            "merged"
+        } else {
+            "separate"
+        },
+        if experiments.cull_back_faces {
+            "not drawn"
+        } else {
+            "drawn"
+        },
     );
+    if let Some(note) = diagnostics.and_then(|store| render_note(&store)) {
+        info!("render passes: {note}");
+    }
     *stats = FrameStats::default();
+}
+
+/// What the renderer measured lately, pass by pass: the time the GPU and
+/// the CPU spent, and how much was drawn. `None` without measurements
+/// (they are taken with `--render-stats`, where the graphics API has
+/// them).
+fn render_note(store: &DiagnosticsStore) -> Option<String> {
+    // By pass, then by what was measured; in order, so that the line reads
+    // the same every time.
+    let mut passes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, f64>> =
+        Default::default();
+    for diagnostic in store.iter() {
+        let path = diagnostic.path().as_str();
+        let Some((pass, field)) = path
+            .strip_prefix("render/")
+            .and_then(|rest| rest.rsplit_once('/'))
+        else {
+            continue;
+        };
+        if let Some(value) = diagnostic.average() {
+            passes
+                .entry(pass.to_owned())
+                .or_default()
+                .insert(field.to_owned(), value);
+        }
+    }
+    let notes: Vec<String> = passes
+        .iter()
+        .filter_map(|(pass, fields)| {
+            let time = |field: &str| fields.get(field).copied();
+            // Passes that take no time to speak of are left out.
+            let (gpu, cpu) = (time("elapsed_gpu"), time("elapsed_cpu"));
+            if gpu.unwrap_or(0.0) < 0.1 && cpu.unwrap_or(0.0) < 0.1 {
+                return None;
+            }
+            let mut note = pass.clone();
+            if let Some(gpu) = gpu {
+                note += &format!(" GPU {gpu:.1} ms");
+            }
+            if let Some(cpu) = cpu {
+                note += &format!(" CPU {cpu:.1} ms");
+            }
+            for (field, name) in [
+                ("vertex_shader_invocations", "vertices"),
+                ("clipper_primitives_out", "triangles"),
+                ("fragment_shader_invocations", "fragments"),
+            ] {
+                if let Some(count) = time(field) {
+                    note += &format!(" {name} {:.0} k", count / 1000.0);
+                }
+            }
+            Some(note)
+        })
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// Notes in the log when a frame took much longer than the ones before
@@ -1951,8 +2196,14 @@ mod tests {
                 .shown
                 .map(|(detail, _)| detail)
         };
-        assert_eq!(detail_at(&app, -200.0), Some(BuildingDetail::Parts));
-        assert_eq!(detail_at(&app, -1250.0), Some(BuildingDetail::Blocks));
+        assert_eq!(
+            detail_at(&app, -200.0),
+            Some((BuildingDetail::Parts, false))
+        );
+        assert_eq!(
+            detail_at(&app, -1250.0),
+            Some((BuildingDetail::Blocks, false))
+        );
 
         // Each part stands upright in a building chunk, at a sensible size.
         let mut query = app
@@ -1989,7 +2240,7 @@ mod tests {
         let loader = app.world().resource::<ChunkLoader>();
         assert_eq!(
             loader.buildings[&first_row].shown.map(|(detail, _)| detail),
-            Some(BuildingDetail::Parts)
+            Some((BuildingDetail::Parts, false))
         );
 
         // Far from the town, the buildings are gone.
@@ -2067,6 +2318,201 @@ mod tests {
                     ..placement
                 })
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn merged_parts_are_the_same_shapes_in_the_same_places() {
+        let models = crate::part_models::test_support::bundled_buildings();
+        let placements = [
+            BuildingPlacement {
+                part: 0,
+                offset: [10.0, 5.0, -20.0],
+                yaw: 0.7,
+                scale_width: 1.2,
+                scale_depth: 0.8,
+                scale_height: 1.5,
+            },
+            BuildingPlacement {
+                part: 3,
+                offset: [-40.0, 2.0, 15.0],
+                yaw: -2.0,
+                scale_width: 1.0,
+                scale_depth: 1.0,
+                scale_height: 1.0,
+            },
+            // A part that does not exist is left out.
+            BuildingPlacement {
+                part: usize::MAX,
+                offset: [0.0; 3],
+                yaw: 0.0,
+                scale_width: 1.0,
+                scale_depth: 1.0,
+                scale_height: 1.0,
+            },
+        ];
+        let (merged, parts) = merge_parts(&models, &placements).expect("two parts");
+        assert_eq!(parts, 2);
+        let (first, second) = (&models.models[0], &models.models[3]);
+        let vertices = first.mesh.positions.len() + second.mesh.positions.len();
+        assert_eq!(merged.positions.len(), vertices);
+        assert_eq!(merged.normals.len(), vertices);
+        assert_eq!(merged.colors.len(), vertices);
+        assert_eq!(
+            merged.indices.len(),
+            first.mesh.indices.len() + second.mesh.indices.len()
+        );
+        assert!(
+            merged
+                .indices
+                .iter()
+                .all(|&index| (index as usize) < vertices)
+        );
+
+        // Each vertex is where its entity's transform would have put it.
+        let mut at = 0;
+        for (model, placement) in [(first, &placements[0]), (second, &placements[1])] {
+            let transform = part_transform(model.front, model.center, placement);
+            for (position, normal) in model.mesh.positions.iter().zip(&model.mesh.normals) {
+                let expected = transform.transform_point(Vec3::from_array(*position));
+                let got = Vec3::from_array(merged.positions[at]);
+                assert!((got - expected).length() < 1e-3, "{got} {expected}");
+                // Normals stay unit vectors, and upright faces stay upright.
+                let merged_normal = Vec3::from_array(merged.normals[at]);
+                assert!((merged_normal.length() - 1.0).abs() < 1e-4);
+                if normal[1].abs() < 1e-6 {
+                    assert!(merged_normal.y.abs() < 1e-4);
+                }
+                at += 1;
+            }
+        }
+        // The triangles of the second part still face the same way: the
+        // merged mesh has the same winding as the model.
+        let offset = first.mesh.positions.len() as u32;
+        assert_eq!(
+            merged.indices[first.mesh.indices.len()],
+            second.mesh.indices[0] + offset
+        );
+
+        assert!(merge_parts(&models, &[]).is_none());
+    }
+
+    #[test]
+    fn building_parts_can_be_drawn_as_one_mesh_per_chunk() {
+        let world = town_world();
+        let mut app = test_app(Arc::clone(&world), 1600.0);
+        app.insert_resource(BuildingModelSet(Some(
+            crate::part_models::test_support::bundled_buildings(),
+        )));
+        app.insert_resource(DrawDistance { metres: 2000.0 });
+        run_until_ready(&mut app);
+        let separate = count::<PartBuilding>(&mut app);
+        assert!(separate > 0);
+        assert_eq!(count::<MergedParts>(&mut app), 0);
+        let chunks = count::<BuildingChunk>(&mut app);
+
+        // F8: the same parts, as one mesh in each chunk that has any.
+        let press = |app: &mut App, key: KeyCode| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(key);
+            keys.clear();
+        };
+        press(&mut app, KeyCode::F8);
+        assert!(app.world().resource::<Experiments>().merged_buildings);
+        run_until_ready(&mut app);
+        app.update();
+        assert_eq!(count::<PartBuilding>(&mut app), 0);
+        let mut query = app.world_mut().query::<(&MergedParts, &ChildOf)>();
+        let merged: Vec<(usize, Entity)> = query
+            .iter(app.world())
+            .map(|(parts, parent)| (parts.0, parent.0))
+            .collect();
+        assert_eq!(
+            merged.iter().map(|(parts, _)| parts).sum::<usize>(),
+            separate
+        );
+        for (_, parent) in &merged {
+            assert!(app.world().get::<BuildingChunk>(*parent).is_some());
+        }
+        assert_eq!(count::<BuildingChunk>(&mut app), chunks);
+
+        // And back.
+        press(&mut app, KeyCode::F8);
+        run_until_ready(&mut app);
+        app.update();
+        assert_eq!(count::<PartBuilding>(&mut app), separate);
+        assert_eq!(count::<MergedParts>(&mut app), 0);
+    }
+
+    #[test]
+    fn the_other_experiments_switch_the_camera_and_the_material() {
+        let mut app = test_app(town_world(), 1600.0);
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+        let press = |app: &mut App, key: KeyCode| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(key);
+            keys.clear();
+        };
+        let camera_msaa = |app: &mut App| {
+            let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
+            *query.single(app.world()).expect("one camera")
+        };
+        let culled = |app: &App| {
+            let handle = app.world().resource::<ChunkLoader>().part_material.clone();
+            let materials = app.world().resource::<Assets<StandardMaterial>>();
+            materials.get(&handle).expect("the material").cull_mode
+        };
+        assert_eq!(camera_msaa(&mut app), Msaa::Sample4);
+        assert_eq!(culled(&app), None);
+
+        press(&mut app, KeyCode::F4);
+        app.update();
+        assert_eq!(camera_msaa(&mut app), Msaa::Off);
+        press(&mut app, KeyCode::F11);
+        assert_eq!(culled(&app), Some(Face::Back));
+
+        press(&mut app, KeyCode::F4);
+        app.update();
+        assert_eq!(camera_msaa(&mut app), Msaa::Sample4);
+        press(&mut app, KeyCode::F11);
+        assert_eq!(culled(&app), None);
+    }
+
+    #[test]
+    fn the_render_note_lists_the_passes_that_take_time() {
+        use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath};
+        let mut store = DiagnosticsStore::default();
+        assert_eq!(render_note(&store), None);
+        for (path, value) in [
+            ("render/main_opaque_pass_3d/elapsed_gpu", 12.34),
+            ("render/main_opaque_pass_3d/elapsed_cpu", 0.42),
+            (
+                "render/main_opaque_pass_3d/clipper_primitives_out",
+                1_234_567.0,
+            ),
+            ("render/tonemapping/elapsed_gpu", 0.01),
+            ("render/tonemapping/elapsed_cpu", 0.02),
+            ("fps", 60.0),
+        ] {
+            let mut diagnostic = Diagnostic::new(DiagnosticPath::new(path));
+            diagnostic.add_measurement(DiagnosticMeasurement {
+                time: Instant::now(),
+                value,
+            });
+            store.add(diagnostic);
+        }
+        assert_eq!(
+            render_note(&store).as_deref(),
+            Some("main_opaque_pass_3d GPU 12.3 ms CPU 0.4 ms triangles 1235 k")
         );
     }
 

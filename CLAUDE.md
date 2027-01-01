@@ -6,16 +6,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Ekagen Cycling(いいかげんサイクリング)は、スマートトレーナーと連携し、GPX/TCX/FIT のルートを OSM と標高データから手続き型生成した 3D 世界で走るデスクトップアプリ(Rust + Bevy)。GitHub で OSS として公開する(MIT と Apache 2.0 のデュアルライセンス)。
 
-**現時点は M1、M3、M4 の前半を実装済み(M2 の Bluetooth は最後に回す)。** ルートファイルを与えると、標高タイルと地図データを必要に応じて取得し、道路、地形、土地利用(森林、農地、水域など)、森林の樹木を 3D で描き、一人称視点でルート上を進む。
+**現時点は M1、M3、M4 の前半を実装済みで、M5 の途中(M2 の Bluetooth は最後に回す)。** ルートファイルを与えると、標高タイルと地図データを必要に応じて取得し、道路、地形、土地利用(森林、農地、水域など)、樹木、建物、線路と列車、船を 3D で描き、一人称視点でルート上を進む。
 
 ```
 ekagencycling                                  # 診断画面(立方体、GPU、Bluetooth の確認結果)
 ekagencycling --playback 30 <ROUTE>            # 時速 30 km の一定速度で走行再生(機器なし)
 ekagencycling --simulated-input <ROUTE>        # キーボードで設定したパワーで走る
 ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画の余力を FPS で見る
+ekagencycling --no-vsync --render-stats --playback 30 <ROUTE> # 描画の工程ごとの GPU の時間もログに出す
 ```
 
-ルートの選択画面、機器の接続画面、HUD、建物、データ取得ツールはまだない。
+ルートの選択画面、機器の接続画面、HUD、データ取得ツールはまだない。
 
 クレート(`crates/<名前>`、パッケージ名は `ekagen_<名前>`)。Bevy に依存するのは `app` だけ:
 
@@ -38,13 +39,13 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
 - `MapData` の型や抽出の内容を変えたら、`osm_extract::FORMAT_VERSION` を上げる(保存済みのファイルが切り出し直される)。`worldgen::hash` の計算は変えない(同じ種から同じ世界にならなくなる)。
 - 試験用のルートファイルは `crates/route/tests/data/` にある。すべて人工のデータで、実際の走行記録は置かない(FIT は `make_fit.py` が生成する)。
 
-- `ekagencycling.md`: 仕様書(版0.62)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
+- `ekagencycling.md`: 仕様書(版0.63)。これが唯一の正。リポジトリの最上位に置く(3.3節)。
 
 仕様書は約1,600行ある。作業に関係する節を読んでから実装すること。
 
 ## 次にやること
 
-次は **M5(建物と CC0 素材の取り込み)**。順番は M5、M4 の後半(データ取得ツール)、M6、M7 で、M2(Bluetooth)は最後(D-54)。全体の進み具合と、M5 に入るときに決めることの一覧は、仕様書 12章の「全体の進み具合と、次にやること」にある。着手の前に、仕様書の 4.4節(3D 部品)、5.5節(配置の規則)、5.8節(描画)、5.13節(M4 前半の実装)を読むこと。
+**M5(建物と CC0 素材の取り込み)の途中。** 建物、樹木、船、線路と列車、地図データの道路は、表示まで Windows の実機で確認済み。いまの課題は市街地での速度(Iris Xe で 32〜41 fps)で、原因を切り分けている(`--render-stats` と F4・F8・F11。経過は仕様書 12章の「M5 の状況」)。そのあとの候補は、動く物(列車、船)、道路の作り込み(中央線、歩道、交差点)、そのほかの「ヘンテコな世界」の要素(Q-56)。順番は M5、M4 の後半(データ取得ツール)、M6、M7 で、M2(Bluetooth)は最後(D-54)。着手の前に、仕様書の 4.4節(3D 部品)、5.8節(描画)、5.9節(描画品質)、5.13〜5.16節(実装の記録)を読むこと。
 
 ## 開発者との進め方
 
@@ -58,7 +59,7 @@ ekagencycling --no-vsync --playback 30 <ROUTE> # 垂直同期を切り、描画�
   - 配布物: CI の実行ページの URL、成果物の名前(`ekagencycling-windows`)、中の zip の名前(`ekagencycling-<版>-dev.<コミットの先頭12桁>-windows-x86_64.zip`)。
   - 実行コマンド: 展開したフォルダーで打つ形で、オプションまで書く(例: `.\ekagencycling.exe --no-vsync --playback 30 "<GPXのパス>"`)。ルートファイルの場所は開発者しか知らないので、そこだけ置き換えてもらう。置き換える箇所は `<GPXのパス>` のように、そのまま打つと誤りだと分かる書き方にする(`C:\path\to\route.gpx` のような本物らしい例は、そのまま実行されてしまう)。市街地など、ルートの途中を見てもらうときは `--start-km <距離>` を使う。走行再生中は、上下の矢印キーの長押しで加速・減速(上限 500 km/h)、PageUp・PageDown で 1 km 先・手前へ移動できる。
   - ログ: Windows は `%LOCALAPPDATA%\EkagenCycling\logs\ekagencycling.log`(1つ前の起動の分は `ekagencycling.previous.log`)。macOS は `~/Library/Application Support/EkagenCycling/logs/`、Linux は `~/.local/share/EkagenCycling/logs/`。探してほしい行は、文字列をそのまま示し、検索のコマンドも付ける(例: `Select-String -Path "$env:LOCALAPPDATA\EkagenCycling\logs\ekagencycling.log" -Pattern "tree models"`)。
-  - 画面のどこを見るか、キー操作(F1、F2、F3 で描画距離。F5、F6、F7 で樹木を模型で描く距離。F9 で建物、F10 で樹木の表示の切り替え。W・A・S・D で視線を上下左右に向け、R で正面に戻す)も具体的に書く。速度は、目測ではなく、ログの `frame rate:` の行(10秒ごと)で比べる。
+  - 画面のどこを見るか、キー操作(F1、F2、F3 で描画距離。F5、F6、F7 で樹木を模型で描く距離。F9 で建物、F10 で樹木の表示の切り替え。F4 で MSAA、F8 で建物の部品を区画ごとに1つのメッシュにまとめるか、F11 で模型の裏面を描くかの切り替え(速度の原因の切り分け用)。W・A・S・D で視線を上下左右に向け、R で正面に戻す)も具体的に書く。速度は、目測ではなく、ログの `frame rate:` の行(10秒ごと)で比べる。
 - 仕様を変えたら、版を上げて変更履歴に1行足す。決定は D-xx、未決は Q-xx として記録する。
 - 決まっていないことは、暫定方針で進めて後から差し替えられる作りにし、何を仮に決めたかを報告する。根幹に関わるものだけ、着手前に尋ねる。
 - 実機での結果や測定値は、開発者が言ったとおりに仕様書 12章へ記録する。見ていないものを「確認済み」と書かない。

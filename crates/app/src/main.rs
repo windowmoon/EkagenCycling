@@ -64,6 +64,7 @@ fn main() {
         PresentMode::AutoVsync
     };
     let screenshot = screenshot::ScreenshotPlugin::from_options(&options);
+    let render_stats = options.render_stats;
 
     let mut app = App::new();
     app.add_plugins(
@@ -94,6 +95,11 @@ fn main() {
         ));
         app.insert_resource(world_view::PropModelSet(part_models::PropModels::bundled()));
         app.add_plugins(world_view::WorldViewPlugin);
+        if render_stats {
+            // Times each render pass on the GPU and counts what it draws;
+            // the world view notes the results in the log.
+            app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        }
     }
     if let Some(screenshot) = screenshot {
         app.add_plugins(screenshot);

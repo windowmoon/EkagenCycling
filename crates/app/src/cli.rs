@@ -27,6 +27,8 @@ Development options:
       --no-vsync            Do not wait for the display between frames, so
                             that the frame rate shows how fast drawing
                             really is
+      --render-stats        Note in the log how long the GPU takes over
+                            each render pass and how much it draws
       --start-km <KM>       Start this far along the route
       --screenshot <FILE>   Save a picture of the window to FILE (PNG), then
                             exit
@@ -70,6 +72,9 @@ pub struct Options {
     /// Whether to draw as fast as possible instead of in step with the
     /// display.
     pub no_vsync: bool,
+    /// Whether to measure the render passes and note the results in the
+    /// log.
+    pub render_stats: bool,
     /// Where along the route to start, in kilometres.
     pub start_km: Option<f64>,
     /// Where to save a picture of the window before exiting.
@@ -106,6 +111,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             "-V" | "--version" => return Ok(Command::Version),
             "--offline" => options.offline = true,
             "--no-vsync" => options.no_vsync = true,
+            "--render-stats" => options.render_stats = true,
             "--simulated-input" => set_mode(&mut options, Mode::SimulatedInput)?,
             "--playback" => {
                 let speed_kmh = number("--playback", &value("--playback")?)?;
@@ -218,6 +224,8 @@ mod tests {
         ]);
         assert!(parsed.offline);
         assert!(parsed.no_vsync);
+        assert!(!parsed.render_stats);
+        assert!(options(&["--render-stats"]).render_stats);
         assert!(!options(&[]).no_vsync);
         assert_eq!(parsed.start_km, Some(12.5));
         assert_eq!(parsed.screenshot, Some(PathBuf::from("out.png")));
