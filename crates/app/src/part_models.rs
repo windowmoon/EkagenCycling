@@ -145,7 +145,13 @@ impl BuildingModels {
                 PartKind::Shop => BuildingClass::Shop,
                 PartKind::Office => BuildingClass::Office,
                 PartKind::Industrial => BuildingClass::Industrial,
-                PartKind::Conifer | PartKind::Broadleaf | PartKind::Shrub | PartKind::Rock => {
+                // Hospitals are kept for buildings the map data says are
+                // hospitals, which are not told apart yet.
+                PartKind::Hospital
+                | PartKind::Conifer
+                | PartKind::Broadleaf
+                | PartKind::Shrub
+                | PartKind::Rock => {
                     continue;
                 }
             };
@@ -307,8 +313,8 @@ mod tests {
     #[test]
     fn the_bundled_buildings_load() {
         let models = test_support::bundled_buildings();
-        assert_eq!(models.models.len(), 60);
-        assert_eq!(models.parts().len(), 60);
+        assert_eq!(models.models.len(), 59);
+        assert_eq!(models.parts().len(), 59);
         for class in [
             BuildingClass::House,
             BuildingClass::Apartments,

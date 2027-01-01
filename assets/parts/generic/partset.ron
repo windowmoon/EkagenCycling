@@ -72,7 +72,7 @@
         (id: "commercial-k", kind: Shop, file: "kenney-city-kit-commercial/building-k.glb", source: "kenney-city-kit-commercial", scale: 6.5, width_m: 13.54, depth_m: 6.12, height_m: 9.56),
         (id: "commercial-l", kind: Apartments, file: "kenney-city-kit-commercial/building-l.glb", source: "kenney-city-kit-commercial", scale: 6.5, width_m: 8.91, depth_m: 9.11, height_m: 14.75),
         (id: "commercial-m", kind: Apartments, file: "kenney-city-kit-commercial/building-m.glb", source: "kenney-city-kit-commercial", scale: 6.5, width_m: 8.06, depth_m: 8.07, height_m: 20.48),
-        (id: "commercial-n", kind: Apartments, file: "kenney-city-kit-commercial/building-n.glb", source: "kenney-city-kit-commercial", scale: 6.5, width_m: 15.08, depth_m: 11.83, height_m: 16.12),
+        (id: "hospital-a", kind: Hospital, file: "kenney-city-kit-commercial/building-n.glb", source: "kenney-city-kit-commercial", scale: 6.5, width_m: 15.08, depth_m: 11.83, height_m: 16.12),
         (id: "office-a", kind: Office, file: "kenney-city-kit-commercial/building-skyscraper-a.glb", source: "kenney-city-kit-commercial", scale: 6.5, width_m: 8.84, depth_m: 8.84, height_m: 18.72),
         (id: "office-b", kind: Office, file: "kenney-city-kit-commercial/building-skyscraper-b.glb", source: "kenney-city-kit-commercial", scale: 6.5, width_m: 8.84, depth_m: 8.84, height_m: 29.12),
         (id: "office-c", kind: Office, file: "kenney-city-kit-commercial/building-skyscraper-c.glb", source: "kenney-city-kit-commercial", scale: 6.5, width_m: 8.32, depth_m: 9.02, height_m: 26.52),

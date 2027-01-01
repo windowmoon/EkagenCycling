@@ -29,6 +29,9 @@ pub enum PartKind {
     Shop,
     Office,
     Industrial,
+    /// A building that is recognizably a hospital. Not used for buildings
+    /// in general: a town is not full of hospitals.
+    Hospital,
     Conifer,
     Broadleaf,
     Shrub,

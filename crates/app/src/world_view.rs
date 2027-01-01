@@ -66,7 +66,7 @@ const BUILDING_RANGE_M: f64 = 2000.0;
 
 /// How far buildings are drawn in full, in metres: parts as models, and
 /// windows on the rest. Farther away every building is a plain block.
-const BUILDING_DETAIL_RANGE_M: f64 = 600.0;
+const BUILDING_DETAIL_RANGE_M: f64 = 350.0;
 
 /// For how long after the world view did something a slow frame is put
 /// down to it, in seconds. What is put on screen in one frame reaches the
@@ -1607,9 +1607,9 @@ mod tests {
         run_until_ready(&mut app);
 
         // The houses near the rider are parts; those in chunks more than
-        // 600 m away are plain blocks.
+        // 350 m away are plain blocks.
         let parts = count::<PartBuilding>(&mut app);
-        assert!((40..100).contains(&parts), "{parts} parts");
+        assert!((20..100).contains(&parts), "{parts} parts");
         let chunks = count::<BuildingChunk>(&mut app);
         assert!((4..=16).contains(&chunks), "{chunks} building chunks");
         let rider = world.pose_at(1600.0).position;
