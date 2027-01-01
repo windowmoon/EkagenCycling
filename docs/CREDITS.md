@@ -8,7 +8,7 @@ Every third-party asset must be listed here before it is committed.
 
 ### 3D parts: Kenney kits
 
-Building and tree models in `assets/parts/generic/`, by Kenney (<https://kenney.nl>),
+Building, tree and boat models in `assets/parts/generic/`, by Kenney (<https://kenney.nl>),
 under Creative Commons Zero (CC0 1.0):
 <https://creativecommons.org/publicdomain/zero/1.0/>.
 
@@ -18,6 +18,7 @@ under Creative Commons Zero (CC0 1.0):
 | City Kit (Commercial) | 2.1 | <https://kenney.nl/assets/city-kit-commercial> | 19 buildings (`building-*.glb`), `colormap.png` |
 | City Kit (Industrial) | 2.0 | <https://kenney.nl/assets/city-kit-industrial> | 20 buildings (`building-*.glb`), `colormap.png` |
 | Nature Kit | 2.1 | <https://kenney.nl/assets/nature-kit> | 27 trees (`tree_*.glb`) |
+| Watercraft Kit | 2.1 | <https://kenney.nl/assets/watercraft-pack> | 25 boats (`boat-*.glb`), 8 ships (`ship-*.glb`), `colormap.png` |
 
 The files are unmodified copies from the "GLB format" folder of each kit
 ("GLTF format" for the Nature Kit),

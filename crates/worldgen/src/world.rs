@@ -267,7 +267,7 @@ impl World {
 
     /// The terrain's elevation at a point in the plane, shifted to line up
     /// with the road, or `None` where there is no data.
-    fn terrain_m(&self, east_m: f64, north_m: f64) -> Option<f64> {
+    pub(crate) fn terrain_m(&self, east_m: f64, north_m: f64) -> Option<f64> {
         if !self.has_terrain {
             return None;
         }

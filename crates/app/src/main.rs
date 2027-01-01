@@ -92,6 +92,7 @@ fn main() {
         app.insert_resource(world_view::BuildingModelSet(
             part_models::BuildingModels::bundled(),
         ));
+        app.insert_resource(world_view::PropModelSet(part_models::PropModels::bundled()));
         app.add_plugins(world_view::WorldViewPlugin);
     }
     if let Some(screenshot) = screenshot {

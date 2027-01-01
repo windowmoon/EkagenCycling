@@ -34,6 +34,7 @@ mod buildings;
 mod hash;
 mod landcover;
 mod mesh;
+mod props;
 mod road;
 mod road_index;
 mod terrain;
@@ -45,6 +46,7 @@ pub use buildings::{
 };
 pub use landcover::Cover;
 pub use mesh::MeshData;
+pub use props::{PropKind, PropPlacement};
 pub use terrain::ChunkId;
 pub use vegetation::{TreeColors, TreePlacement};
 pub use world::{Pose, World, WorldPoint, WorldSettings};

@@ -33,11 +33,11 @@ use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use ekagen_parts::{Front, PartMesh};
 use ekagen_worldgen::{
-    BuildingChunk as BuildingPlan, BuildingDetail, BuildingPlacement, ChunkId, MeshData,
-    TreePlacement, World, WorldPoint,
+    BuildingChunk as BuildingPlan, BuildingDetail, BuildingPlacement, ChunkId, MeshData, PropKind,
+    PropPlacement, TreePlacement, World, WorldPoint,
 };
 
-use crate::part_models::{BuildingModels, TreeModels};
+use crate::part_models::{BuildingModels, PropModels, TreeModels};
 use crate::ride_screen::{RideSystems, RideView};
 
 /// The height of the rider's eyes above the road, in metres.
@@ -68,6 +68,10 @@ const BUILDING_RANGE_M: f64 = 2000.0;
 /// windows on the rest. Farther away every building is a plain block.
 const BUILDING_DETAIL_RANGE_M: f64 = 350.0;
 
+/// How far props (boats and the like) are drawn, in metres, if the draw
+/// distance is not shorter.
+const PROP_RANGE_M: f64 = 2000.0;
+
 /// For how long after the world view did something a slow frame is put
 /// down to it, in seconds. What is put on screen in one frame reaches the
 /// GPU in the frames after it.
@@ -84,6 +88,7 @@ impl Plugin for WorldViewPlugin {
             .init_resource::<TreeModelRange>()
             .init_resource::<BuildingModelSet>()
             .init_resource::<Layers>()
+            .init_resource::<PropModelSet>()
             .init_resource::<FrameStats>()
             .add_systems(Startup, spawn_camera_and_light)
             .add_systems(
@@ -136,6 +141,47 @@ pub struct TreeModelSet(pub Option<Arc<TreeModels>>);
 /// with: placements refer to them by position.
 #[derive(Resource, Default)]
 pub struct BuildingModelSet(pub Option<Arc<BuildingModels>>);
+
+/// The prop models. Without any, there are no props.
+#[derive(Resource, Default)]
+pub struct PropModelSet(pub Option<Arc<PropModels>>);
+
+/// The props of a chunk that are on screen: the parent of one entity per
+/// prop.
+#[derive(Component)]
+struct PropChunk;
+
+/// One prop. A child of its [`PropChunk`].
+#[derive(Component)]
+struct Prop;
+
+/// The meshes of the prop models, by kind, with the middle of each
+/// model's base (x, z) in metres.
+struct PropMeshes {
+    by_kind: std::collections::BTreeMap<PropKind, Vec<(Handle<Mesh>, [f32; 2])>>,
+    material: Handle<StandardMaterial>,
+}
+
+impl PropMeshes {
+    /// The mesh for a prop and where to put it, relative to the origin of
+    /// its chunk.
+    fn place(&self, prop: &PropPlacement) -> Option<(Handle<Mesh>, Transform)> {
+        let models = self.by_kind.get(&prop.kind)?;
+        let (mesh, center) = models.get(prop.variant as usize % models.len().max(1))?;
+        let rotation = Quat::from_rotation_y(prop.yaw);
+        // Put the middle of the model's base, not its origin, on the spot.
+        let translation =
+            Vec3::from_array(prop.offset) - rotation * Vec3::new(center[0], 0.0, center[1]);
+        Some((
+            mesh.clone(),
+            Transform {
+                translation,
+                rotation,
+                scale: Vec3::ONE,
+            },
+        ))
+    }
+}
 
 /// Which kinds of things are drawn. Switching one off shows, on a test
 /// machine, what it costs (F9: buildings, F10: trees).
@@ -229,6 +275,7 @@ enum Job {
     /// of simple shapes.
     Trees(ChunkId, usize, bool),
     Buildings(ChunkId, BuildingDetail),
+    Props(ChunkId),
 }
 
 /// What a background thread built.
@@ -244,6 +291,7 @@ enum Product {
     /// Trees to draw as models.
     Trees(Option<(WorldPoint, Vec<TreePlacement>)>),
     Buildings(Option<BuildingPlan>),
+    Props(Option<(WorldPoint, Vec<PropPlacement>)>),
 }
 
 /// The meshes of the building models, in the order world generation
@@ -339,6 +387,11 @@ struct ChunkLoader {
     buildings: HashMap<ChunkId, BuildingState>,
     /// The building models, if there are any.
     building_meshes: Option<BuildingMeshes>,
+    /// The props of the chunks near the rider: `None` while they are being
+    /// worked out, then the entity, if the chunk has any props.
+    props: HashMap<ChunkId, Option<Option<Entity>>>,
+    /// The prop models, if there are any.
+    prop_meshes: Option<PropMeshes>,
 }
 
 /// The buildings of one chunk.
@@ -382,7 +435,8 @@ impl ChunkLoader {
             .values()
             .filter(|state| state.pending.is_some())
             .count();
-        terrain + trees + buildings
+        let props = self.props.values().filter(|state| state.is_none()).count();
+        terrain + trees + buildings + props
     }
 }
 
@@ -488,6 +542,7 @@ fn start_world(
     loader: Option<Res<ChunkLoader>>,
     tree_models: Res<TreeModelSet>,
     building_models: Res<BuildingModelSet>,
+    prop_models: Res<PropModelSet>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -515,6 +570,20 @@ fn start_world(
                 mesh: meshes.add(part_to_bevy_mesh(&model.mesh)),
                 front: model.front,
                 center: model.center,
+            })
+            .collect(),
+        material: part_material.clone(),
+    });
+    let prop_meshes = prop_models.0.as_ref().map(|models| PropMeshes {
+        by_kind: models
+            .by_kind
+            .iter()
+            .map(|(kind, models)| {
+                let uploaded = models
+                    .iter()
+                    .map(|model| (meshes.add(part_to_bevy_mesh(&model.mesh)), model.center))
+                    .collect();
+                (*kind, uploaded)
             })
             .collect(),
         material: part_material.clone(),
@@ -625,6 +694,7 @@ fn start_world(
                         Job::Trees(id, level, false) => {
                             Product::Mesh(world.vegetation_chunk_mesh(id, level))
                         }
+                        Job::Props(id) => Product::Props(world.prop_chunk(id)),
                         Job::Buildings(id, detail) => {
                             Product::Buildings(world.building_chunk(id, detail))
                         }
@@ -660,6 +730,8 @@ fn start_world(
         tree_meshes,
         buildings: HashMap::new(),
         building_meshes,
+        props: HashMap::new(),
+        prop_meshes,
     });
 }
 
@@ -816,6 +888,32 @@ fn request_chunks(
         }
     }
 
+    // --- Props ---
+    if loader.prop_meshes.is_some() {
+        let range = PROP_RANGE_M.min(load_m);
+        let keep: HashSet<ChunkId> = near(range + chunk_size).into_iter().collect();
+        loader.props.retain(|id, state| {
+            if keep.contains(id) {
+                return true;
+            }
+            if let Some(Some(entity)) = state {
+                commands.entity(*entity).despawn();
+                work.removed += 1;
+            }
+            false
+        });
+        for id in near(range) {
+            if loader.props.contains_key(&id) {
+                continue;
+            }
+            missing += 1;
+            if pending < MAX_PENDING_CHUNKS && loader.jobs.send(Job::Props(id)).is_ok() {
+                loader.props.insert(id, None);
+                pending += 1;
+            }
+        }
+    }
+
     // --- Trees ---
     let model_levels = if loader.tree_meshes.is_some() {
         tree_model_range.levels
@@ -918,6 +1016,46 @@ fn receive_chunks(
                     .id();
                 loader.terrain.insert(id, TerrainState::Loaded(entity));
                 shown += 1;
+            }
+            Job::Props(id) => {
+                // Only chunks that are still wanted.
+                if !matches!(loader.props.get(&id), Some(None)) {
+                    continue;
+                }
+                let Product::Props(props) = product else {
+                    continue;
+                };
+                let entity = match (props, &loader.prop_meshes) {
+                    (Some((origin, props)), Some(models)) => {
+                        let parent = commands
+                            .spawn((
+                                PropChunk,
+                                WorldAnchor(origin),
+                                Transform::default(),
+                                Visibility::default(),
+                            ))
+                            .id();
+                        let bundles: Vec<_> = props
+                            .iter()
+                            .filter_map(|prop| {
+                                let (mesh, transform) = models.place(prop)?;
+                                Some((
+                                    Prop,
+                                    Mesh3d(mesh),
+                                    MeshMaterial3d(models.material.clone()),
+                                    transform,
+                                    ChildOf(parent),
+                                ))
+                            })
+                            .collect();
+                        commands.spawn_batch(bundles);
+                        Some(parent)
+                    }
+                    _ => None,
+                };
+                loader.props.insert(id, Some(entity));
+                // A chunk without props is not worth a note.
+                shown += usize::from(entity.is_some());
             }
             Job::Buildings(id, detail) => {
                 let Some(state) = loader.buildings.get_mut(&id) else {
@@ -1036,7 +1174,7 @@ fn receive_chunks(
                         }
                         parent
                     }),
-                    Product::Buildings(_) => None,
+                    Product::Buildings(_) | Product::Props(_) => None,
                 };
                 state.shown = Some((level, entity));
                 shown += 1;
@@ -1145,6 +1283,7 @@ fn note_frame_rate(
     tree_chunks: Query<(), With<TreeChunk>>,
     building_chunks: Query<(), With<BuildingChunk>>,
     terrain_chunks: Query<(), With<TerrainChunk>>,
+    props: Query<(), With<Prop>>,
 ) {
     if loader.is_none() {
         return;
@@ -1159,7 +1298,7 @@ fn note_frame_rate(
     info!(
         "frame rate: {:.0} fps over {:.0} s (slowest frame {:.0} ms); draw distance {:.0} m, tree models \
          up to {:.0} m; on screen: {} terrain chunks, {} tree chunks with {} model trees{}, {} building \
-         chunks with {} parts{}",
+         chunks with {} parts{}, {} props",
         f64::from(stats.frames) / stats.seconds,
         stats.seconds,
         stats.slowest_s * 1000.0,
@@ -1172,6 +1311,7 @@ fn note_frame_rate(
         building_chunks.iter().count(),
         part_buildings.iter().count(),
         if layers.buildings { "" } else { " (hidden)" },
+        props.iter().count(),
     );
     *stats = FrameStats::default();
 }
@@ -1886,6 +2026,66 @@ mod tests {
 
         press(&mut app, KeyCode::F9);
         assert_eq!(hidden(&mut app).0, 0);
+    }
+
+    #[test]
+    fn boats_are_drawn_on_the_water() {
+        // The test route beside a lake that covers everything east of it.
+        let corner = |lat: f64, lon: f64| Coord::from_degrees(lat, lon);
+        let lake = Area {
+            kind: AreaKind::Water,
+            id: 1,
+            outer: vec![vec![
+                corner(37.9, 140.001),
+                corner(37.9, 140.2),
+                corner(38.2, 140.2),
+                corner(38.2, 140.001),
+                corner(37.9, 140.001),
+            ]],
+            inner: Vec::new(),
+            building: None,
+        };
+        let map = MapData {
+            areas: vec![lake],
+            ..MapData::default()
+        };
+        let terrain: Arc<dyn ElevationSource> = Arc::new(|_: LatLon| Some(80.0));
+        let world = Arc::new(World::new(
+            &test_route(),
+            terrain,
+            Some(&map),
+            WorldSettings::default(),
+        ));
+        let mut app = test_app(Arc::clone(&world), 1500.0);
+        app.insert_resource(PropModelSet(Some(
+            crate::part_models::test_support::bundled_props(),
+        )));
+        app.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut app);
+
+        let boats = count::<Prop>(&mut app);
+        assert!(boats > 30, "{boats} boats");
+        // Each is a child of a prop chunk, upright and at its real size,
+        // east of the road.
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(&ChildOf, &Transform), With<Prop>>();
+        let seen: Vec<(Entity, Transform)> = query
+            .iter(app.world())
+            .map(|(parent, transform)| (parent.0, *transform))
+            .collect();
+        for (parent, transform) in seen {
+            assert!(app.world().get::<PropChunk>(parent).is_some());
+            assert_eq!(transform.scale, Vec3::ONE);
+            assert!((transform.rotation * Vec3::Y - Vec3::Y).length() < 1e-5);
+        }
+
+        // Without models there are no props, and nothing is asked for.
+        let mut plain = test_app(world, 1500.0);
+        plain.insert_resource(DrawDistance { metres: 1000.0 });
+        run_until_ready(&mut plain);
+        assert_eq!(count::<Prop>(&mut plain), 0);
+        assert!(plain.world().resource::<ChunkLoader>().props.is_empty());
     }
 
     #[test]

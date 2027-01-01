@@ -36,6 +36,10 @@ pub enum PartKind {
     Broadleaf,
     Shrub,
     Rock,
+    /// A small boat, for lakes and rivers as well as the sea.
+    Boat,
+    /// A ship, for the sea and large lakes.
+    Ship,
 }
 
 /// The side of the model that is its front, in the axes of the glTF file

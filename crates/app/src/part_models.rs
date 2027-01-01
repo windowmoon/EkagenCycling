@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use bevy::log::{info, warn};
 use ekagen_osm_extract::BuildingClass;
 use ekagen_parts::{Front, PartKind, PartMesh, PartSet};
-use ekagen_worldgen::{BuildingPart, TreeColors};
+use ekagen_worldgen::{BuildingPart, PropKind, TreeColors};
 
 use crate::paths;
 
@@ -151,7 +151,9 @@ impl BuildingModels {
                 | PartKind::Conifer
                 | PartKind::Broadleaf
                 | PartKind::Shrub
-                | PartKind::Rock => {
+                | PartKind::Rock
+                | PartKind::Boat
+                | PartKind::Ship => {
                     continue;
                 }
             };
@@ -207,6 +209,65 @@ impl BuildingModels {
     /// The parts, for world generation.
     pub fn parts(&self) -> Vec<BuildingPart> {
         self.models.iter().map(|model| model.part).collect()
+    }
+}
+
+/// One model of a prop: something that stands about for the fun of it.
+pub struct PropModel {
+    pub mesh: PartMesh,
+    /// The middle of the model's base (x, z), in metres.
+    pub center: [f32; 2],
+}
+
+/// The prop models by kind, each kind in the order of the part set.
+pub struct PropModels {
+    pub by_kind: std::collections::BTreeMap<PropKind, Vec<PropModel>>,
+}
+
+impl PropModels {
+    /// Reads the prop models of the part set in `directory`.
+    pub fn load(directory: &Path) -> Result<Self, String> {
+        let set =
+            PartSet::load(&directory.join("partset.ron")).map_err(|error| error.to_string())?;
+        let mut by_kind: std::collections::BTreeMap<PropKind, Vec<PropModel>> = Default::default();
+        for part in &set.parts {
+            let kind = match part.kind {
+                PartKind::Boat => PropKind::Boat,
+                PartKind::Ship => PropKind::Ship,
+                _ => continue,
+            };
+            let mesh = set
+                .load_mesh(directory, part)
+                .map_err(|error| error.to_string())?;
+            let (low, high) = mesh.bounds();
+            by_kind.entry(kind).or_default().push(PropModel {
+                mesh,
+                center: [(low[0] + high[0]) / 2.0, (low[2] + high[2]) / 2.0],
+            });
+        }
+        Ok(Self { by_kind })
+    }
+
+    /// The models bundled with the application, read on first use. `None`
+    /// if they cannot be read; there are then no props.
+    pub fn bundled() -> Option<Arc<PropModels>> {
+        static BUNDLED: OnceLock<Option<Arc<PropModels>>> = OnceLock::new();
+        BUNDLED
+            .get_or_init(|| {
+                let root = paths::asset_root()?;
+                match Self::load(&root.join(PART_SET)) {
+                    Ok(models) => {
+                        let count: usize = models.by_kind.values().map(Vec::len).sum();
+                        info!("prop models: {count}");
+                        Some(Arc::new(models))
+                    }
+                    Err(error) => {
+                        warn!("prop models not loaded, there will be no boats: {error}");
+                        None
+                    }
+                }
+            })
+            .clone()
     }
 }
 
@@ -270,6 +331,14 @@ pub mod test_support {
             .join("../../assets")
             .join(PART_SET);
         Arc::new(BuildingModels::load(&directory).expect("the bundled part set loads"))
+    }
+
+    /// The bundled prop models, found from the source tree.
+    pub fn bundled_props() -> Arc<PropModels> {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets")
+            .join(PART_SET);
+        Arc::new(PropModels::load(&directory).expect("the bundled part set loads"))
     }
 
     /// The bundled models, found from the source tree.
@@ -349,6 +418,14 @@ mod tests {
             .collect();
         assert!(roofs.len() > 5, "the roofs are all alike");
         assert!(BuildingModels::load(Path::new("/nonexistent")).is_err());
+    }
+
+    #[test]
+    fn the_bundled_props_load() {
+        let models = test_support::bundled_props();
+        assert_eq!(models.by_kind[&PropKind::Boat].len(), 25);
+        assert_eq!(models.by_kind[&PropKind::Ship].len(), 8);
+        assert!(PropModels::load(Path::new("/nonexistent")).is_err());
     }
 
     #[test]
